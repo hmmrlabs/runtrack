@@ -1,0 +1,11 @@
+[project]
+name = "runtrack"
+version = "0.1.0"
+description = "A self-hosted experiment and token usage tracker for open-weight models"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = []
+
+[tool.uv]
+package = false
