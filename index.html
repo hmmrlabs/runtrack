@@ -30,6 +30,17 @@
         <button id="next" type="button" disabled>Next</button>
       </nav>
     </section>
+    <section aria-labelledby="datasets-title">
+      <h2 id="datasets-title">Datasets</h2>
+      <p>Where each dataset lives. Runtrack stores pointers and facts, not the data.</p>
+      <div class="scroll">
+        <table>
+          <thead><tr><th scope="col">Dataset</th><th scope="col">Location</th><th scope="col">Size</th>
+          <th scope="col">Files</th><th scope="col">License</th><th scope="col">Runs</th></tr></thead>
+          <tbody id="datasets"></tbody>
+        </table>
+      </div>
+    </section>
     <section aria-labelledby="compare-title">
       <h2 id="compare-title">Compare runs</h2>
       <p id="message" role="status"></p>

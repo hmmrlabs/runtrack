@@ -18,6 +18,7 @@ dl { margin: .65rem 0; }
 dt, dd { display: inline; margin: 0; }
 dd::after { content: ""; display: block; }
 pre { white-space: pre-wrap; font-size: .85rem; }
+#datasets td { overflow-wrap: anywhere; }
 #metric-control:not([hidden]) { display: block; margin-top: 1rem; }
 svg { width: 100%; max-width: 60rem; height: auto; display: block; }
 svg text { font-size: 13px; fill: #172236; }
