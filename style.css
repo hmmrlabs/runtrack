@@ -1,0 +1,24 @@
+:root { font: 16px/1.5 system-ui, sans-serif; color: #172236; background: #f3f6fa; }
+body { margin: 0 auto; max-width: 76rem; padding: 1.5rem; }
+header p, section > p { color: #445369; }
+h1, h2, h3, p { margin: 0 0 .65rem; }
+main { display: grid; gap: 1rem; }
+section, article { background: white; border: 1px solid #dbe2ec; border-radius: .65rem; padding: 1rem; }
+input, select, button { font: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+form, nav { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .65rem; }
+nav { margin: .65rem 0 0; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: .45rem .65rem; border-bottom: 1px solid #e6ebf1; }
+.scroll { overflow-x: auto; }
+#details { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
+article { min-width: 0; overflow-wrap: anywhere; }
+dl { margin: .65rem 0; }
+dt, dd { display: inline; margin: 0; }
+dd::after { content: ""; display: block; }
+pre { white-space: pre-wrap; font-size: .85rem; }
+#metric-control:not([hidden]) { display: block; margin-top: 1rem; }
+svg { width: 100%; max-width: 60rem; height: auto; display: block; }
+svg text { font-size: 13px; fill: #172236; }
+#chart ul { display: flex; gap: .75rem 1.5rem; flex-wrap: wrap; }

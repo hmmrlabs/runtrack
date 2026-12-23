@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Runtrack</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header><h1>Runtrack</h1><p>Experiments and token usage for open-weight models</p></header>
+  <main>
+    <section aria-labelledby="runs-title">
+      <h2 id="runs-title">Runs</h2>
+      <form id="filters">
+        <label>Project <input id="project" placeholder="All projects"></label>
+        <button>Filter</button>
+        <button id="refresh" type="button">Refresh</button>
+      </form>
+      <p>Select up to four runs to compare.</p>
+      <div class="scroll">
+        <table>
+          <thead><tr><th scope="col">Compare</th><th scope="col">Run</th><th scope="col">Project</th>
+          <th scope="col">Model</th><th scope="col">Status</th><th scope="col">Started</th></tr></thead>
+          <tbody id="runs"></tbody>
+        </table>
+      </div>
+      <nav aria-label="Run pages">
+        <button id="prev" type="button" disabled>Previous</button>
+        <button id="next" type="button" disabled>Next</button>
+      </nav>
+    </section>
+    <section aria-labelledby="compare-title">
+      <h2 id="compare-title">Compare runs</h2>
+      <p id="message" role="status"></p>
+      <div id="details"></div>
+      <label id="metric-control" hidden>Metric <select id="metric"></select></label>
+      <div id="chart"></div>
+      <p id="chart-note" role="status"></p>
+    </section>
+  </main>
+</body>
+</html>

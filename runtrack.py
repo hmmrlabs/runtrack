@@ -1,0 +1,313 @@
+"""Runtrack: a small, dependency-free experiment tracker."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+from pathlib import Path
+import re
+import sqlite3
+from urllib.parse import urlsplit, parse_qs
+from urllib.request import Request, urlopen
+from uuid import uuid4
+import os
+
+
+TOKEN_FIELDS = {"input", "output", "training"}
+MAX_INT = (1 << 53) - 1  # Integers that round-trip through the browser.
+MAX_BODY = 256 * 1024
+RUN_PATH = re.compile(r"/api/runs/([a-f0-9]{32})(?:/(log|finish|series))?")
+
+
+class Client:
+    def __init__(self, url=None):
+        self.url = (url or os.getenv("RUNTRACK_URL", "http://127.0.0.1:8765")).rstrip("/")
+
+    def _post(self, path, data):
+        req = Request(self.url + path, json.dumps(data, allow_nan=False).encode(),
+                      {"Content-Type": "application/json"}, method="POST")
+        with urlopen(req, timeout=10) as response:
+            return json.load(response)
+
+    def start(self, project, name, *, model="", revision="", config=None):
+        run = self._post("/api/runs", dict(project=project, name=name, model=model,
+                                          revision=revision, config={} if config is None else config))
+        return Run(self, run["id"])
+
+
+class Run:
+    def __init__(self, client, run_id):
+        self.client, self.id = client, run_id
+
+    def log(self, step, *, metrics=None, tokens=None):
+        """Log scalars and/or per-step token deltas. Re-logging a key replaces it."""
+        self.client._post(f"/api/runs/{self.id}/log",
+                          dict(step=step, metrics={} if metrics is None else metrics,
+                               tokens={} if tokens is None else tokens))
+
+    def finish(self, status="completed"):
+        self.client._post(f"/api/runs/{self.id}/finish", {"status": status})
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+class APIError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def text(value, field, *, required=False):
+    if not isinstance(value, str) or len(value) > 250 or (required and not value.strip()):
+        raise APIError(f"{field} must be a {'nonempty ' if required else ''}string up to 250 characters")
+    return value
+
+
+def integer(value, field):
+    if type(value) is not int or not 0 <= value <= MAX_INT:
+        raise APIError(f"{field} must be an integer between 0 and {MAX_INT}")
+    return value
+
+
+def object_field(value, field):
+    if not isinstance(value, dict):
+        raise APIError(f"{field} must be a JSON object")
+    return value
+
+
+def strict_float(raw):
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("nonfinite number")
+    return value
+
+
+def reject_constant(raw):
+    raise ValueError(f"invalid JSON constant: {raw}")
+
+
+@contextmanager
+def connect(path):
+    db = sqlite3.connect(path, timeout=15)
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute("PRAGMA foreign_keys = ON")
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
+def get_run(db, run_id):
+    row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    if row is None:
+        raise APIError("Run not found", 404)
+    return dict(row)
+
+
+def create_run(db, data):
+    run = {
+        "id": uuid4().hex,
+        "project": text(data.get("project"), "project", required=True),
+        "name": text(data.get("name"), "name", required=True),
+        "model": text(data.get("model", ""), "model"),
+        "revision": text(data.get("revision", ""), "revision"),
+        "config": json.dumps(object_field(data.get("config", {}), "config")),
+        "created_at": now(),
+        "status": "running",
+    }
+    db.execute("""INSERT INTO runs(id, project, name, model, revision, config, created_at, status)
+                  VALUES (:id, :project, :name, :model, :revision, :config, :created_at, :status)""", run)
+    return {"id": run["id"]}
+
+
+def log_step(db, run_id, data):
+    step = integer(data.get("step"), "step")
+    metrics = object_field(data.get("metrics", {}), "metrics")
+    tokens = object_field(data.get("tokens", {}), "tokens")
+    if len(metrics) > 128 or not tokens.keys() <= TOKEN_FIELDS or not (metrics or tokens):
+        raise APIError("Provide 1–128 metrics and/or token fields: input, output, training")
+    points = []
+    for key, value in metrics.items():
+        text(key, "metric name", required=True)
+        if type(value) not in (int, float) or (type(value) is int and abs(value) > MAX_INT) or (
+            type(value) is float and not math.isfinite(value)
+        ):
+            raise APIError("Metrics must be finite numbers; integers must be browser-safe")
+        points.append((run_id, "metric", key, step, value))
+    for key, value in tokens.items():
+        points.append((run_id, "token", key, step, integer(value, key)))
+    db.execute("BEGIN IMMEDIATE")
+    if get_run(db, run_id)["status"] != "running":
+        raise APIError("Run has already finished", 409)
+    db.executemany("""INSERT INTO points(run_id, kind, name, step, value) VALUES (?, ?, ?, ?, ?)
+                      ON CONFLICT (run_id, kind, name, step) DO UPDATE SET value = excluded.value""",
+                   points)
+    return {"ok": True}
+
+
+def finish_run(db, run_id, data):
+    status = data.get("status", "completed")
+    if status not in ("completed", "failed", "cancelled"):
+        raise APIError("Invalid finish status")
+    db.execute("BEGIN IMMEDIATE")
+    current = get_run(db, run_id)["status"]
+    if current != "running" and current != status:
+        raise APIError("Run has already finished with a different status", 409)
+    if current == "running":
+        db.execute("UPDATE runs SET status = ?, finished_at = ? WHERE id = ?", (status, now(), run_id))
+    return {"ok": True}
+
+
+def run_details(db, run_id):
+    run = get_run(db, run_id)
+    run["config"] = json.loads(run["config"])
+    run["metrics"] = [r[0] for r in db.execute(
+        "SELECT DISTINCT name FROM points WHERE run_id = ? AND kind = 'metric' ORDER BY name", (run_id,)
+    )]
+    # Accumulate exact totals even when a long run exceeds SQLite's SUM integer range.
+    totals = dict.fromkeys(sorted(TOKEN_FIELDS), 0)
+    for name, value in db.execute("SELECT name, value FROM points WHERE run_id = ? AND kind = 'token'",
+                                  (run_id,)):
+        totals[name] += value
+    run["tokens"] = {name: str(total) for name, total in totals.items()}
+    return run
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, data, status=200, mime="application/json; charset=utf-8"):
+        body = data if isinstance(data, bytes) else json.dumps(data, allow_nan=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+                         "base-uri 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def dispatch(self, write=False):
+        try:
+            if self.server.loopback_only:
+                host = urlsplit("//" + self.headers.get("Host", "")).hostname
+                if host not in ("localhost", "127.0.0.1"):
+                    raise APIError("Unexpected Host header", 403)
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            if not write and url.path in ("/", "/app.js", "/style.css"):
+                name, mime = {
+                    "/": ("index.html", "text/html"),
+                    "/app.js": ("app.js", "text/javascript"),
+                    "/style.css": ("style.css", "text/css"),
+                }[url.path]
+                return self.reply(Path(__file__).with_name(name).read_bytes(), mime=mime + "; charset=utf-8")
+            match = RUN_PATH.fullmatch(url.path)
+            if url.path != "/api/runs" and not match:
+                raise APIError("Not found", 404)
+            with connect(self.server.db_path) as db:
+                if write:
+                    if self.headers.get_content_type() != "application/json":
+                        raise APIError("Expected application/json", 415)
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= MAX_BODY:
+                        raise APIError("Body must be between 1 byte and 256 KiB", 413)
+                    data = object_field(json.loads(self.rfile.read(length).decode("utf-8"),
+                                                   parse_float=strict_float, parse_constant=reject_constant),
+                                        "request")
+                    if not match:
+                        result, status = create_run(db, data), 201
+                    elif match[2] in ("log", "finish"):
+                        action = log_step if match[2] == "log" else finish_run
+                        result, status = action(db, match[1], data), 200
+                    else:
+                        raise APIError("Method not allowed", 405)
+                elif not match:
+                    offset = integer(int(query.get("offset", ["0"])[0]), "offset")
+                    project = query.get("project", [""])[0]
+                    rows = db.execute("""SELECT id, project, name, model, revision, status, created_at
+                                         FROM runs WHERE (? = '' OR project = ?)
+                                         ORDER BY created_at DESC, id DESC LIMIT 101 OFFSET ?""",
+                                      (project, project, offset)).fetchall()
+                    result = {"runs": [dict(r) for r in rows[:100]],
+                              "next_offset": offset + 100 if len(rows) > 100 else None}
+                    status = 200
+                elif not match[2]:
+                    result, status = run_details(db, match[1]), 200
+                elif match[2] == "series":
+                    metric = text(query.get("metric", [""])[0], "metric", required=True)
+                    get_run(db, match[1])
+                    rows = db.execute("""SELECT step, value FROM points
+                                         WHERE run_id = ? AND kind = 'metric' AND name = ?
+                                         ORDER BY step DESC LIMIT 2001""", (match[1], metric)).fetchall()
+                    result = {"points": [list(row) for row in reversed(rows[:2000])],
+                              "truncated": len(rows) > 2000}
+                    status = 200
+                else:
+                    raise APIError("Method not allowed", 405)
+            self.reply(result, status)
+        except APIError as exc:
+            self.reply({"error": str(exc)}, exc.status)
+        except (ValueError, RecursionError):
+            self.reply({"error": "Invalid request values or JSON"}, 400)
+        except (TimeoutError, BrokenPipeError, ConnectionResetError):
+            pass
+        except sqlite3.OperationalError:
+            self.log_error("Database operation failed")
+            self.reply({"error": "Database unavailable"}, 503)
+
+    def setup(self):
+        self.request.settimeout(30)
+        super().setup()
+
+    def do_GET(self):
+        self.dispatch()
+
+    def do_POST(self):
+        self.dispatch(write=True)
+
+
+def make_server(host, port, db_path):
+    with connect(db_path) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS runs (
+                id TEXT PRIMARY KEY, project TEXT NOT NULL, name TEXT NOT NULL,
+                model TEXT NOT NULL, revision TEXT NOT NULL, config TEXT NOT NULL,
+                created_at TEXT NOT NULL, status TEXT NOT NULL, finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS runs_created ON runs(created_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS runs_project_created ON runs(project, created_at DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS points (
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                kind TEXT NOT NULL, name TEXT NOT NULL, step INTEGER NOT NULL, value NOT NULL,
+                PRIMARY KEY (run_id, kind, name, step)
+            ) WITHOUT ROWID;
+        """)
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.db_path = db_path
+    server.loopback_only = server.server_address[0] == "127.0.0.1"
+    return server
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--db", type=Path, default=Path("runs.sqlite3"))
+    args = parser.parse_args()
+    with make_server(args.host, args.port, args.db) as server:
+        print(f"Runtrack listening at http://{args.host}:{server.server_port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
