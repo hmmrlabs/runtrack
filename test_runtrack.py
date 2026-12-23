@@ -6,7 +6,7 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from runtrack import Client, MAX_INT, make_server
+from runtrack import Client, MAX_INT, import_datasets, make_server
 
 
 class TrackerTests(unittest.TestCase):
@@ -84,3 +84,48 @@ class TrackerTests(unittest.TestCase):
             with urlopen(self.url + path, timeout=3) as response:
                 self.assertEqual(response.headers.get_content_type(), mime)
                 self.assertTrue(response.read())
+
+    def test_datasets_register_update_and_link_runs(self):
+        self.client.dataset("isbi14", "gs://bucket/isbi14/", description="Cervical cytology",
+                            license="unstated", size_bytes=279728004, files=9,
+                            metadata={"source": "https://example.org/isbi14"})
+        self.client.dataset("isbi14", "gs://bucket/isbi14-v2/", files=10)
+        self.client.dataset("serv-ct", "gs://bucket/serv-ct/")
+        run = self.client.start("cd-jepa", "probe", datasets=["serv-ct", "isbi14", "isbi14"])
+        self.client.start("cd-jepa", "other")
+        self.stop()
+        self.launch()
+        listed = {d["name"]: d for d in self.get("/api/datasets")["datasets"]}
+        self.assertEqual(sorted(listed), ["isbi14", "serv-ct"])
+        self.assertEqual(listed["isbi14"]["uri"], "gs://bucket/isbi14-v2/")
+        self.assertEqual((listed["isbi14"]["files"], listed["isbi14"]["size_bytes"]), (10, None))
+        self.assertEqual(listed["isbi14"]["metadata"], {})
+        self.assertEqual(listed["isbi14"]["runs"], 1)
+        details = self.get("/api/datasets/isbi14")
+        self.assertEqual([r["id"] for r in details["runs"]], [run.id])
+        self.assertEqual(self.get(f"/api/runs/{run.id}")["datasets"], ["isbi14", "serv-ct"])
+
+    def test_dataset_errors(self):
+        for name in ("", "../etc", "-x", "a" * 129, 7):
+            with self.assertRaises(HTTPError) as result:
+                self.client.dataset(name, "gs://bucket/x/")
+            self.assertEqual(result.exception.code, 400)
+        with self.assertRaises(HTTPError) as result:
+            self.client.start("cd-jepa", "run", datasets=["missing"])
+        self.assertEqual(result.exception.code, 404)
+        self.assertEqual(self.get("/api/runs")["runs"], [])
+        with self.assertRaises(HTTPError) as result:
+            self.get("/api/datasets/missing")
+        self.assertEqual(result.exception.code, 404)
+
+    def test_import_datasets_from_toml(self):
+        manifest = Path(self.db).with_name("datasets.toml")
+        manifest.write_text(
+            '[datasets.isbi14]\nuri = "gs://bucket/isbi14/"\nfiles = 9\n'
+            '[datasets.isbi14.metadata]\nsha256s = "SHA256SUMS"\n'
+            '[datasets.fmri]\nuri = "r2://bucket/fmri/"\nlicense = "internal"\n'
+        )
+        import_datasets(manifest, self.client)
+        listed = {d["name"]: d for d in self.get("/api/datasets")["datasets"]}
+        self.assertEqual(listed["isbi14"]["metadata"], {"sha256s": "SHA256SUMS"})
+        self.assertEqual(listed["fmri"]["license"], "internal")

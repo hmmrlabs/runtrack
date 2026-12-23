@@ -4,7 +4,7 @@ An MIT-licensed, self-hosted experiment tracker for open-weight model runs. No S
 
 ## Quick start
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run from the `runtrack` folder. The project uses Python 3.10+ and has no third-party Python dependencies. `uv run` creates and syncs the project environment automatically.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run from the `runtrack` folder. The project uses Python 3.11+ and has no third-party Python dependencies. `uv run` creates and syncs the project environment automatically.
 
 ```sh
 uv run --locked runtrack.py --db runs.sqlite3
@@ -37,6 +37,19 @@ run.finish()  # Also accepts "failed" or "cancelled".
 - Points are keyed by run, step, and field. Logging the same field at the same step replaces its prior value, so a retry during an active run doesn't double count. Other fields at the same step are untouched. Use a single writer per run (such as rank 0 with aggregated counts).
 - Token totals always include all logged steps. Charts show the latest 2,000 points per run/metric; earlier points stay in SQLite.
 - Use `Client(url=...)` or `RUNTRACK_URL` to change the server address. The client logs synchronously; log at intervals rather than on every batch for fast loops.
+
+## Datasets
+
+Register where each dataset lives so runs can name what they used. Runtrack stores the pointer and facts you supply (location, size, file count, license, free-form metadata such as checksums or access notes), never the data.
+
+```python
+client = Client()
+client.dataset("isbi14", "gs://your-bucket/isbi14/", license="unstated", files=9,
+               metadata={"source": "https://example.org/isbi14", "checksums": "SHA256SUMS"})
+run = client.start("finetune", "baseline", datasets=["isbi14"])
+```
+
+Registering an existing name replaces its entry. Starting a run with an unregistered dataset fails. Keep a team manifest in TOML, one `[datasets.NAME]` table per dataset with the same keys as `Client.dataset()`, and load it into a running server with `uv run --locked runtrack.py --import-datasets datasets.toml`. Keep a manifest of private locations out of public repositories. The dashboard lists datasets with the runs that used them; `GET /api/datasets` and `GET /api/datasets/NAME` return the same as JSON.
 
 ## Share with the team
 

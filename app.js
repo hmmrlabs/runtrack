@@ -66,6 +66,43 @@ async function listRuns() {
   }
 }
 
+const bytes = (n) => {
+  if (n === null) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  const i = n > 0 ? Math.min(units.length - 1, Math.floor(Math.log10(n) / 3)) : 0;
+  return `${(n / 1000 ** i).toLocaleString(undefined, { maximumFractionDigits: 1 })} ${units[i]}`;
+};
+
+async function listDatasets() {
+  try {
+    const { datasets } = await api("/api/datasets");
+    const rows = datasets.map((d) => {
+      const tr = node("tr");
+      const name = node("td");
+      const more = node("details");
+      more.append(node("summary", d.name), node("p", d.description || "No description."),
+        node("pre", JSON.stringify(d.metadata, null, 2)));
+      name.append(more);
+      tr.append(name, node("td", d.uri), node("td", bytes(d.size_bytes)),
+        node("td", d.files === null ? "—" : d.files.toLocaleString()), node("td", d.license || "—"),
+        node("td", String(d.runs)));
+      return tr;
+    });
+    if (!rows.length) {
+      const row = node("tr"), cell = node("td", "No datasets registered.");
+      cell.colSpan = 6;
+      row.append(cell);
+      rows.push(row);
+    }
+    el("datasets").replaceChildren(...rows);
+  } catch (err) {
+    const row = node("tr"), cell = node("td", `Could not load datasets: ${err.message}`);
+    cell.colSpan = 6;
+    row.append(cell);
+    el("datasets").replaceChildren(row);
+  }
+}
+
 function card(run) {
   const article = node("article");
   const tokenList = node("dl");
@@ -78,8 +115,9 @@ function card(run) {
   const remove = node("button", "Remove from comparison");
   remove.type = "button";
   remove.onclick = () => { selected.delete(run.id); listRuns(); compare(); };
+  const data = node("p", run.datasets.length ? `Datasets: ${run.datasets.join(", ")}` : "No datasets linked");
   article.append(node("h3", `${run.project} / ${run.name}`), node("p", model), node("p", run.status),
-    tokenList, config, remove);
+    data, tokenList, config, remove);
   return article;
 }
 
@@ -183,8 +221,9 @@ el("filters").onsubmit = (event) => {
   offset = 0;
   listRuns();
 };
-el("refresh").onclick = () => { listRuns(); compare(); };
+el("refresh").onclick = () => { listRuns(); listDatasets(); compare(); };
 el("prev").onclick = () => { offset = Math.max(0, offset - 100); listRuns(); };
 el("next").onclick = () => { if (nextOffset !== null) { offset = nextOffset; listRuns(); } };
 listRuns();
+listDatasets();
 compare();

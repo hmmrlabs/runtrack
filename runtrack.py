@@ -1,4 +1,8 @@
-"""Runtrack: a small, dependency-free experiment tracker."""
+"""Runtrack: a small, dependency-free experiment tracker.
+
+Serve the dashboard and API:  runtrack.py --db runs.sqlite3
+Load a dataset manifest:      runtrack.py --import-datasets datasets.toml [--url URL]
+"""
 
 import argparse
 from contextlib import contextmanager
@@ -9,6 +13,7 @@ import math
 from pathlib import Path
 import re
 import sqlite3
+import tomllib
 from urllib.parse import urlsplit, parse_qs
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -19,6 +24,9 @@ TOKEN_FIELDS = {"input", "output", "training"}
 MAX_INT = (1 << 53) - 1  # Integers that round-trip through the browser.
 MAX_BODY = 256 * 1024
 RUN_PATH = re.compile(r"/api/runs/([a-f0-9]{32})(?:/(log|finish|series))?")
+DATASET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+DATASET_PATH = re.compile(r"/api/datasets/([A-Za-z0-9][A-Za-z0-9._-]{0,127})")
+MAX_RUN_DATASETS = 32
 
 
 class Client:
@@ -31,10 +39,20 @@ class Client:
         with urlopen(req, timeout=10) as response:
             return json.load(response)
 
-    def start(self, project, name, *, model="", revision="", config=None):
+    def start(self, project, name, *, model="", revision="", config=None, datasets=None):
+        """Start a run. `datasets` names registered datasets the run uses."""
         run = self._post("/api/runs", dict(project=project, name=name, model=model,
-                                          revision=revision, config={} if config is None else config))
+                                          revision=revision, config={} if config is None else config,
+                                          datasets=[] if datasets is None else datasets))
         return Run(self, run["id"])
+
+    def dataset(self, name, uri, *, description="", license="", size_bytes=None, files=None,
+                metadata=None):
+        """Register a dataset, or replace the entry with this name. Runtrack stores only the
+        pointer and facts about the data, not the data."""
+        return self._post("/api/datasets", dict(
+            name=name, uri=uri, description=description, license=license, size_bytes=size_bytes,
+            files=files, metadata={} if metadata is None else metadata))
 
 
 class Run:
@@ -61,9 +79,19 @@ class APIError(Exception):
         self.status = status
 
 
-def text(value, field, *, required=False):
-    if not isinstance(value, str) or len(value) > 250 or (required and not value.strip()):
-        raise APIError(f"{field} must be a {'nonempty ' if required else ''}string up to 250 characters")
+def text(value, field, *, required=False, limit=250):
+    if not isinstance(value, str) or len(value) > limit or (required and not value.strip()):
+        raise APIError(f"{field} must be a {'nonempty ' if required else ''}string up to {limit} characters")
+    return value
+
+
+def optional_integer(value, field):
+    return None if value is None else integer(value, field)
+
+
+def dataset_name(value):
+    if not isinstance(value, str) or not DATASET_NAME.fullmatch(value):
+        raise APIError("Dataset names are 1–128 letters, digits, '.', '_' or '-', starting with a letter or digit")
     return value
 
 
@@ -110,6 +138,10 @@ def get_run(db, run_id):
 
 
 def create_run(db, data):
+    datasets = data.get("datasets", [])
+    if not isinstance(datasets, list) or len(datasets) > MAX_RUN_DATASETS:
+        raise APIError(f"datasets must be a list of up to {MAX_RUN_DATASETS} dataset names")
+    datasets = sorted({dataset_name(name) for name in datasets})
     run = {
         "id": uuid4().hex,
         "project": text(data.get("project"), "project", required=True),
@@ -122,7 +154,55 @@ def create_run(db, data):
     }
     db.execute("""INSERT INTO runs(id, project, name, model, revision, config, created_at, status)
                   VALUES (:id, :project, :name, :model, :revision, :config, :created_at, :status)""", run)
+    for name in datasets:
+        if db.execute("SELECT 1 FROM datasets WHERE name = ?", (name,)).fetchone() is None:
+            raise APIError(f"Unknown dataset: {name}; register it first", 404)
+        db.execute("INSERT INTO run_datasets(run_id, dataset) VALUES (?, ?)", (run["id"], name))
     return {"id": run["id"]}
+
+
+def upsert_dataset(db, data):
+    row = {
+        "name": dataset_name(data.get("name")),
+        "uri": text(data.get("uri"), "uri", required=True, limit=1000),
+        "description": text(data.get("description", ""), "description", limit=4000),
+        "license": text(data.get("license", ""), "license"),
+        "size_bytes": optional_integer(data.get("size_bytes"), "size_bytes"),
+        "files": optional_integer(data.get("files"), "files"),
+        "metadata": json.dumps(object_field(data.get("metadata", {}), "metadata")),
+        "updated_at": now(),
+    }
+    db.execute("""INSERT INTO datasets(name, uri, description, license, size_bytes, files, metadata, updated_at)
+                  VALUES (:name, :uri, :description, :license, :size_bytes, :files, :metadata, :updated_at)
+                  ON CONFLICT (name) DO UPDATE SET uri = excluded.uri, description = excluded.description,
+                  license = excluded.license, size_bytes = excluded.size_bytes, files = excluded.files,
+                  metadata = excluded.metadata, updated_at = excluded.updated_at""", row)
+    return {"name": row["name"]}
+
+
+def dataset_row(row):
+    dataset = dict(row)
+    dataset["metadata"] = json.loads(dataset["metadata"])
+    return dataset
+
+
+def list_datasets(db):
+    rows = db.execute("""SELECT d.*, COUNT(rd.run_id) AS runs FROM datasets d
+                         LEFT JOIN run_datasets rd ON rd.dataset = d.name
+                         GROUP BY d.name ORDER BY d.name""").fetchall()
+    return {"datasets": [dataset_row(r) for r in rows]}
+
+
+def dataset_details(db, name):
+    row = db.execute("SELECT * FROM datasets WHERE name = ?", (name,)).fetchone()
+    if row is None:
+        raise APIError("Dataset not found", 404)
+    dataset = dataset_row(row)
+    dataset["runs"] = [dict(r) for r in db.execute(
+        """SELECT r.id, r.project, r.name, r.status, r.created_at FROM run_datasets rd
+           JOIN runs r ON r.id = rd.run_id WHERE rd.dataset = ?
+           ORDER BY r.created_at DESC LIMIT 100""", (name,))]
+    return dataset
 
 
 def log_step(db, run_id, data):
@@ -175,6 +255,8 @@ def run_details(db, run_id):
                                   (run_id,)):
         totals[name] += value
     run["tokens"] = {name: str(total) for name, total in totals.items()}
+    run["datasets"] = [r[0] for r in db.execute(
+        "SELECT dataset FROM run_datasets WHERE run_id = ? ORDER BY dataset", (run_id,))]
     return run
 
 
@@ -208,18 +290,21 @@ class Handler(BaseHTTPRequestHandler):
                 }[url.path]
                 return self.reply(Path(__file__).with_name(name).read_bytes(), mime=mime + "; charset=utf-8")
             match = RUN_PATH.fullmatch(url.path)
-            if url.path != "/api/runs" and not match:
+            dataset = DATASET_PATH.fullmatch(url.path)
+            if url.path not in ("/api/runs", "/api/datasets") and not match and not dataset:
                 raise APIError("Not found", 404)
             with connect(self.server.db_path) as db:
-                if write:
-                    if self.headers.get_content_type() != "application/json":
-                        raise APIError("Expected application/json", 415)
-                    length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < length <= MAX_BODY:
-                        raise APIError("Body must be between 1 byte and 256 KiB", 413)
-                    data = object_field(json.loads(self.rfile.read(length).decode("utf-8"),
-                                                   parse_float=strict_float, parse_constant=reject_constant),
-                                        "request")
+                if url.path == "/api/datasets" or dataset:
+                    if write and not dataset:
+                        result, status = upsert_dataset(db, self.json_body()), 200
+                    elif write:
+                        raise APIError("Method not allowed", 405)
+                    elif dataset:
+                        result, status = dataset_details(db, dataset[1]), 200
+                    else:
+                        result, status = list_datasets(db), 200
+                elif write:
+                    data = self.json_body()
                     if not match:
                         result, status = create_run(db, data), 201
                     elif match[2] in ("log", "finish"):
@@ -261,6 +346,16 @@ class Handler(BaseHTTPRequestHandler):
             self.log_error("Database operation failed")
             self.reply({"error": "Database unavailable"}, 503)
 
+    def json_body(self):
+        if self.headers.get_content_type() != "application/json":
+            raise APIError("Expected application/json", 415)
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 < length <= MAX_BODY:
+            raise APIError("Body must be between 1 byte and 256 KiB", 413)
+        return object_field(json.loads(self.rfile.read(length).decode("utf-8"),
+                                       parse_float=strict_float, parse_constant=reject_constant),
+                            "request")
+
     def setup(self):
         self.request.settimeout(30)
         super().setup()
@@ -288,6 +383,17 @@ def make_server(host, port, db_path):
                 kind TEXT NOT NULL, name TEXT NOT NULL, step INTEGER NOT NULL, value NOT NULL,
                 PRIMARY KEY (run_id, kind, name, step)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS datasets (
+                name TEXT PRIMARY KEY, uri TEXT NOT NULL, description TEXT NOT NULL,
+                license TEXT NOT NULL, size_bytes INTEGER, files INTEGER, metadata TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS run_datasets (
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                dataset TEXT NOT NULL REFERENCES datasets(name),
+                PRIMARY KEY (run_id, dataset)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS run_datasets_dataset ON run_datasets(dataset);
         """)
     server = ThreadingHTTPServer((host, port), Handler)
     server.db_path = db_path
@@ -295,12 +401,26 @@ def make_server(host, port, db_path):
     return server
 
 
+def import_datasets(path, client):
+    """Register every [datasets.NAME] table in a TOML manifest; keys match Client.dataset()."""
+    manifest = tomllib.loads(path.read_text())
+    for name, fields in manifest["datasets"].items():
+        client.dataset(name, **fields)
+        print(f"registered {name}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", type=Path, default=Path("runs.sqlite3"))
+    parser.add_argument("--import-datasets", type=Path, metavar="TOML",
+                        help="register each [datasets.NAME] table with a running server, then exit")
+    parser.add_argument("--url", help="server for --import-datasets (default: RUNTRACK_URL or local)")
     args = parser.parse_args()
+    if args.import_datasets:
+        import_datasets(args.import_datasets, Client(args.url))
+        return
     with make_server(args.host, args.port, args.db) as server:
         print(f"Runtrack listening at http://{args.host}:{server.server_port}", flush=True)
         try:
