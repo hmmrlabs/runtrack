@@ -4,13 +4,13 @@ An MIT-licensed, self-hosted experiment tracker for open-weight model runs. No S
 
 ## Quick start
 
-Use Python 3.10+ and run from the extracted `runtrack` folder:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run from the `runtrack` folder. The project uses Python 3.10+ and has no third-party Python dependencies. `uv run` creates and syncs the project environment automatically.
 
 ```sh
-python runtrack.py --db runs.sqlite3
+uv run --locked runtrack.py --db runs.sqlite3
 ```
 
-Open <http://127.0.0.1:8765>. In another terminal, run `python demo.py`, then refresh the dashboard to see two sample runs. Filter by exact project name and select up to four runs to compare.
+Open <http://127.0.0.1:8765>. In another terminal, run `uv run --locked demo.py`, then refresh the dashboard to see two sample runs. Filter by exact project name and select up to four runs to compare.
 
 ## Use from training or evaluation code
 
@@ -55,5 +55,5 @@ For the proposed W&B SDK adapter, see the [compatibility plan](wandb-compatibili
 ## Tests
 
 ```sh
-python -m unittest -v
+uv run --locked python -m unittest -v
 ```
