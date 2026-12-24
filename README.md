@@ -44,6 +44,12 @@ run.finish()  # Also accepts "failed" or "cancelled".
 - Token totals always include all logged steps. Charts show the latest 2,000 points per run/metric; earlier points stay in SQLite.
 - Use `Client(url=...)` or `RUNTRACK_URL` to change the server address. The client logs synchronously; log at intervals rather than on every batch for fast loops.
 
+## Link to runs
+
+The dashboard keeps the runs being compared in its address: `/?run=<id>` opens one run (its
+status, error, links and live log) and `/?run=<id1>,<id2>` compares up to four. Copy the address
+to share a comparison, or build the link from a run id to post elsewhere.
+
 ## Datasets
 
 Register where each dataset lives so runs can name what they used. Runtrack stores the pointer and facts you supply (location, size, file count, license, free-form metadata such as checksums or access notes), never the data.

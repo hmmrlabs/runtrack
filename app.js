@@ -10,6 +10,19 @@ const selected = new Set();
 const colors = ["#1d56a8", "#b24020", "#147246", "#882b87"];
 let offset = 0, nextOffset = null, project = "", listVersion = 0, comparisonVersion = 0, chartVersion = 0;
 
+// Runs to compare live in the address, as ?run=ID[,ID...], so a link (from Slack, say) opens
+// those runs and the address can be copied to share the current comparison.
+const runId = /^[a-f0-9]{32}$/;
+const linked = (new URLSearchParams(location.search).get("run") || "").split(",").filter((id) => runId.test(id));
+for (const id of linked.slice(0, colors.length)) selected.add(id);
+
+function syncAddress() {
+  const url = new URL(location.href);
+  if (selected.size) url.searchParams.set("run", [...selected].join(","));
+  else url.searchParams.delete("run");
+  history.replaceState(null, "", url);
+}
+
 async function api(path) {
   const response = await fetch(path);
   const body = await response.json();
@@ -204,6 +217,7 @@ async function compare() {
   el("chart").replaceChildren();
   el("chart-note").textContent = "";
   el("message").textContent = selected.size ? "Loading selected runs…" : "Select runs from the table.";
+  syncAddress();
   if (!selected.size) return;
   try {
     const runs = await Promise.all([...selected].map((id) => api(`/api/runs/${id}`)));
@@ -299,4 +313,4 @@ el("prev").onclick = () => { offset = Math.max(0, offset - 100); listRuns(); };
 el("next").onclick = () => { if (nextOffset !== null) { offset = nextOffset; listRuns(); } };
 listRuns();
 listDatasets();
-compare();
+compare().then(() => { if (linked.length) el("compare-title").scrollIntoView(); });
