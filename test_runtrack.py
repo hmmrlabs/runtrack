@@ -108,6 +108,41 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(seen, [("https://storage.googleapis.com/storage/v1/b/logs-bucket/o/"
                                  "job-logs%2Fj1.log.gz?alt=media", "Bearer tok")])
 
+    def test_live_local_log_is_tailed_by_offset(self):
+        logs = self.db.with_name("logs")
+        logs.mkdir()
+        log = logs / "job1.log"
+        log.write_bytes(b"loading\n")
+        for bad in ("local:../etc/passwd", "local:a/b", "file:///etc/passwd"):
+            with self.assertRaises(HTTPError):
+                self.client._post("/api/runs", {"project": "p", "name": "r", "log": bad})
+        run_id = self.client._post("/api/runs", {"project": "p", "name": "r", "log": "local:job1.log"})["id"]
+
+        def output(query):
+            with urlopen(f"{self.url}/api/runs/{run_id}/output?{query}", timeout=3) as response:
+                return response.read(), int(response.headers["X-Log-Offset"])
+
+        with self.assertRaises(HTTPError) as caught:
+            output("offset=0")
+        self.assertEqual(caught.exception.code, 503)  # no --log-dir
+        self.server.log_dir = logs
+        self.assertEqual(output("offset=0"), (b"loading\n", 8))
+        with log.open("ab") as file:
+            file.write(b"step 1\rstep 2\n")
+        self.assertEqual(output("offset=8"), (b"step 1\rstep 2\n", 22))
+        self.assertEqual(output("offset=22"), (b"", 22))
+        self.assertEqual(output("tail=7"), (b"step 2\n", 22))
+        from runtrack import Run
+        Run(self.client, run_id).finish()  # the job's own finish keeps the pointer
+        self.assertEqual(self.get(f"/api/runs/{run_id}")["log_uri"], "local:job1.log")
+        Run(self.client, run_id).finish(log="gs://logs-bucket/job-logs/j1.log.gz")
+        self.assertEqual(self.get(f"/api/runs/{run_id}")["log_uri"], "gs://logs-bucket/job-logs/j1.log.gz")
+        log.unlink()
+        Run(self.client, run_id).finish(log="local:job1.log")
+        with self.assertRaises(HTTPError) as caught:
+            output("offset=0")
+        self.assertEqual(caught.exception.code, 404)
+
     def test_old_database_gains_new_columns(self):
         self.stop()
         with sqlite3.connect(self.db) as db:

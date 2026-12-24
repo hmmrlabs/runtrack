@@ -135,15 +135,61 @@ function card(run) {
     article.append(why);
   }
   if (run.log_uri) {
-    const full = node("a", "Full log");
-    full.href = `/api/runs/${run.id}/output`;
+    const full = node("a", "Raw log (last MiB)");
+    full.href = `/api/runs/${run.id}/output?tail=1048576`;
     full.target = "_blank";
     full.rel = "noopener";
     links.append(full, " ");
   }
   if (links.childNodes.length) article.append(links);
+  if (run.log_uri) article.append(logView(run));
   article.append(data, tokenList, config, remove);
   return article;
+}
+
+// Terminal output as a person would see it: a carriage return redraws the line (progress bars).
+function screen(text) {
+  return text.split("\n").map((line) => line.slice(line.lastIndexOf("\r", line.length - 2) + 1)).join("\n");
+}
+
+// The run's output, tailed live: fetch the last 64 KiB, then every 2 s whatever was appended, while
+// the panel is open and on the page. Only the last 256 KiB is kept.
+function logView(run) {
+  const view = node("details");
+  view.className = "log";
+  const pre = node("pre");
+  view.append(node("summary", run.status === "running" ? "Log (live)" : "Log"), pre);
+  view.open = run.status === "running" || run.status === "failed";
+  let text = "", offset = null, polling = false;
+  const poll = async () => {
+    if (polling) return;
+    polling = true;
+    try {
+      while (view.open && view.isConnected) {
+        const query = offset === null ? "tail=65536" : `offset=${offset}`;
+        const response = await fetch(`/api/runs/${run.id}/output?${query}`);
+        if (!response.ok) {
+          pre.textContent = (await response.json()).error || response.statusText;
+          break;
+        }
+        offset = Number(response.headers.get("X-Log-Offset"));
+        const chunk = await response.text();
+        if (chunk) {
+          const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+          text = (text + chunk).slice(-262144);
+          pre.textContent = screen(text);
+          if (follow) pre.scrollTop = pre.scrollHeight;
+        }
+        if (run.status !== "running" && !chunk) break;
+        await new Promise((done) => setTimeout(done, chunk.length >= 1048576 ? 0 : 2000));
+      }
+    } finally {
+      polling = false;
+    }
+  };
+  view.addEventListener("toggle", poll);
+  if (view.open) setTimeout(poll, 0);
+  return view;
 }
 
 async function compare() {
