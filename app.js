@@ -161,6 +161,7 @@ function logView(run) {
   view.append(node("summary", run.status === "running" ? "Log (live)" : "Log"), pre);
   view.open = run.status === "running" || run.status === "failed";
   let text = "", offset = null, polling = false;
+  const decoder = new TextDecoder();  // streaming, so a character split across chunks survives
   const poll = async () => {
     if (polling) return;
     polling = true;
@@ -173,15 +174,16 @@ function logView(run) {
           break;
         }
         offset = Number(response.headers.get("X-Log-Offset"));
-        const chunk = await response.text();
+        const bytes = await response.arrayBuffer();
+        const chunk = decoder.decode(bytes, { stream: true });
         if (chunk) {
           const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
           text = (text + chunk).slice(-262144);
           pre.textContent = screen(text);
           if (follow) pre.scrollTop = pre.scrollHeight;
         }
-        if (run.status !== "running" && !chunk) break;
-        await new Promise((done) => setTimeout(done, chunk.length >= 1048576 ? 0 : 2000));
+        if (run.status !== "running" && !bytes.byteLength) break;
+        await new Promise((done) => setTimeout(done, bytes.byteLength >= 1048576 ? 0 : 2000));
       }
     } finally {
       polling = false;
