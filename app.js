@@ -134,6 +134,13 @@ function card(run) {
     why.append(node("summary", "Why it failed"), node("pre", run.error));
     article.append(why);
   }
+  if (run.log_uri) {
+    const full = node("a", "Full log");
+    full.href = `/api/runs/${run.id}/output`;
+    full.target = "_blank";
+    full.rel = "noopener";
+    links.append(full, " ");
+  }
   if (links.childNodes.length) article.append(links);
   article.append(data, tokenList, config, remove);
   return article;

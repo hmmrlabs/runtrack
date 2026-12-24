@@ -77,11 +77,43 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.get(f"/api/runs/{plain.id}")["links"], {})
         self.assertEqual(self.get(f"/api/runs/{plain.id}")["error"], "")
 
+    def test_stored_log_is_served_unzipped(self):
+        import gzip, io
+        from unittest import mock
+        import runtrack
+        run = self.client.start("p", "r")
+        with self.assertRaises(HTTPError) as caught:
+            self.get(f"/api/runs/{run.id}/output")
+        self.assertEqual(caught.exception.code, 404)
+        with self.assertRaises(HTTPError):
+            run.finish("failed", log="https://example.com/x.log")
+        run.finish("failed", error="boom", log="gs://logs-bucket/job-logs/j1.log.gz")
+        self.assertEqual(self.get(f"/api/runs/{run.id}")["log_uri"], "gs://logs-bucket/job-logs/j1.log.gz")
+        with self.assertRaises(HTTPError) as caught:
+            self.get(f"/api/runs/{run.id}/output")
+        self.assertEqual(caught.exception.code, 503)
+        token = self.db.with_name("token")
+        token.write_text("tok\n")
+        self.server.gcs_token_file = token
+        seen = []
+
+        def fake_urlopen(request, timeout):
+            seen.append((request.full_url, request.headers.get("Authorization")))
+            return io.BytesIO(gzip.compress(b"line 1\nTraceback\nRuntimeError: no cc\n"))
+
+        with mock.patch.object(runtrack, "urlopen", fake_urlopen):
+            with urlopen(self.url + f"/api/runs/{run.id}/output", timeout=3) as response:
+                self.assertEqual(response.headers.get_content_type(), "text/plain")
+                self.assertTrue(response.read().endswith(b"RuntimeError: no cc\n"))
+        self.assertEqual(seen, [("https://storage.googleapis.com/storage/v1/b/logs-bucket/o/"
+                                 "job-logs%2Fj1.log.gz?alt=media", "Bearer tok")])
+
     def test_old_database_gains_new_columns(self):
         self.stop()
         with sqlite3.connect(self.db) as db:
             db.execute("ALTER TABLE runs DROP COLUMN error")
             db.execute("ALTER TABLE runs DROP COLUMN links")
+            db.execute("ALTER TABLE runs DROP COLUMN log_uri")
         self.launch()
         run = self.client.start("p", "r")
         run.finish("failed", error="boom")

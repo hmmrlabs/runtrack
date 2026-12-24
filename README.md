@@ -35,6 +35,7 @@ run.finish()  # Also accepts "failed" or "cancelled".
 # run.finish("failed", error=traceback.format_exc(), links={"log": "https://..."})
 ```
 
+- `run.finish(..., log="gs://bucket/object.log.gz")` records where the run's full output is kept, so it never fills the database. A server started with `--gcs-token-file FILE` (a Cloud Storage access token, kept fresh by something else) serves the last 32 MiB of it, unzipped if the name ends in `.gz`, at `/api/runs/ID/output`; the dashboard links it as "Full log". Expire old logs with the bucket's lifecycle rules.
 - A failed run's `error` keeps its last 20,000 characters, where a traceback ends. `links` maps up to 10 labels to http(s) URLs (also accepted by `Client.start`). Finishing a finished run again with the same status adds links and keeps the first error, so a job supervisor can attach a log or chat link after the run reported its own failure.
 
 - Training tokens are counted separately from inference input and output. Decide whether training counts mean non-padding tokens or only loss-bearing tokens, record that choice in config, and use it consistently.
