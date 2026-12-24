@@ -25,3 +25,4 @@ svg text { font-size: 13px; fill: #172236; }
 #chart ul { display: flex; gap: .75rem 1.5rem; flex-wrap: wrap; }
 .error summary { color: #b24020; font-weight: 600; }
 .error pre { max-height: 20rem; overflow: auto; border-left: 3px solid #b24020; padding-left: .5rem; }
+.log pre { max-height: 28rem; overflow: auto; background: #111; color: #ddd; padding: .5rem; }

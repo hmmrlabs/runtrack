@@ -27,6 +27,8 @@ MAX_INT = (1 << 53) - 1  # Integers that round-trip through the browser.
 MAX_BODY = 256 * 1024
 RUN_PATH = re.compile(r"/api/runs/([a-f0-9]{32})(?:/(log|finish|series|output))?")
 LOG_URI = re.compile(r"gs://([a-z0-9][a-z0-9._-]{1,61}[a-z0-9])/(\S{1,1024})")
+LOCAL_LOG = re.compile(r"local:([A-Za-z0-9][A-Za-z0-9._-]{0,199})")
+MAX_CHUNK = 1 << 20  # bytes of a log returned per request
 MAX_LOG = 32 * 2**20  # bytes of a stored log served, from the end
 DATASET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 DATASET_PATH = re.compile(r"/api/datasets/([A-Za-z0-9][A-Za-z0-9._-]{0,127})")
@@ -77,8 +79,9 @@ class Run:
 
     def finish(self, status="completed", *, error="", links=None, log=""):
         """End the run. `error` says why it failed (the end of a traceback or log is kept);
-        `links` adds labelled URLs; `log` is a gs://bucket/object holding the full output, served
-        at /api/runs/ID/output. Finishing again with the same status only adds those."""
+        `links` adds labelled URLs; `log` points at the full output (local:NAME or
+        gs://bucket/object), served at /api/runs/ID/output. Finishing again with the same status
+        only adds those."""
         body = {"status": status, "error": error, "links": {} if links is None else links}
         if log:
             body["log"] = log
@@ -127,12 +130,34 @@ def links_field(value, existing=None):
 
 
 def log_field(value):
-    """Where the run's full output is kept, as gs://bucket/object (gzip if it ends in .gz)."""
+    """Where the run's output is: local:NAME, a file in the server's --log-dir that may still be
+    growing, or gs://bucket/object (gzip if it ends in .gz) once archived."""
     if value == "":
         return ""
-    if not isinstance(value, str) or not LOG_URI.fullmatch(value):
-        raise APIError("log must be a gs://bucket/object URI")
+    if not isinstance(value, str) or not (LOG_URI.fullmatch(value) or LOCAL_LOG.fullmatch(value)):
+        raise APIError("log must be local:NAME or a gs://bucket/object URI")
     return value
+
+
+def log_slice(server, uri, offset, tail):
+    """Bytes of a run's output from `offset` (or its last `tail` bytes), at most MAX_CHUNK, and
+    the offset to ask for next. A local log is read as it grows, so polling shows it live."""
+    local = LOCAL_LOG.fullmatch(uri)
+    if local:
+        if not server.log_dir:
+            raise APIError("This server cannot read local logs (no --log-dir)", 503)
+        path = Path(server.log_dir) / local[1]
+        with path.open("rb") as file:
+            size = path.stat().st_size
+            start = max(0, size - tail) if tail is not None else min(offset, size)
+            file.seek(start)
+            data = file.read(MAX_CHUNK)
+        return data, start + len(data)
+    if not server.gcs_token_file:
+        raise APIError("This server cannot read stored logs (no --gcs-token-file)", 503)
+    data = read_log(uri, server.gcs_token_file)
+    start = max(0, len(data) - tail) if tail is not None else min(offset, len(data))
+    return data[start:start + MAX_CHUNK], start + len(data[start:start + MAX_CHUNK])
 
 
 def read_log(uri, token_file):
@@ -216,10 +241,12 @@ def create_run(db, data):
         "created_at": now(),
         "status": "running",
         "links": json.dumps(links_field(data.get("links", {}))),
+        "log_uri": log_field(data.get("log", "")),
     }
-    db.execute("""INSERT INTO runs(id, project, name, model, revision, config, created_at, status, links)
+    db.execute("""INSERT INTO runs(id, project, name, model, revision, config, created_at, status, links,
+                                   log_uri)
                   VALUES (:id, :project, :name, :model, :revision, :config, :created_at, :status,
-                          :links)""", run)
+                          :links, :log_uri)""", run)
     for name in datasets:
         if db.execute("SELECT 1 FROM datasets WHERE name = ?", (name,)).fetchone() is None:
             raise APIError(f"Unknown dataset: {name}; register it first", 404)
@@ -312,8 +339,9 @@ def finish_run(db, run_id, data):
         raise APIError("Run has already finished with a different status", 409)
     links = json.dumps(links_field(data.get("links", {}), json.loads(run["links"])))
     if current == "running":
-        db.execute("UPDATE runs SET status = ?, finished_at = ?, error = ?, links = ?, log_uri = ? "
-                   "WHERE id = ?", (status, now(), error, links, log, run_id))
+        db.execute("UPDATE runs SET status = ?, finished_at = ?, error = ?, links = ?, "
+                   "log_uri = CASE WHEN ? = '' THEN log_uri ELSE ? END WHERE id = ?",
+                   (status, now(), error, links, log, log, run_id))
     else:
         db.execute("UPDATE runs SET error = CASE WHEN error = '' THEN ? ELSE error END, links = ?, "
                    "log_uri = CASE WHEN ? = '' THEN log_uri ELSE ? END WHERE id = ?",
@@ -340,9 +368,11 @@ def run_details(db, run_id):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, data, status=200, mime="application/json; charset=utf-8"):
+    def reply(self, data, status=200, mime="application/json; charset=utf-8", headers=None):
         body = data if isinstance(data, bytes) else json.dumps(data, allow_nan=False).encode()
         self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -406,14 +436,18 @@ class Handler(BaseHTTPRequestHandler):
                 elif match[2] == "output":
                     uri = get_run(db, match[1])["log_uri"]
                     if not uri:
-                        raise APIError("This run has no stored log", 404)
-                    if not self.server.gcs_token_file:
-                        raise APIError("This server cannot read stored logs (no --gcs-token-file)", 503)
+                        raise APIError("This run has no log", 404)
+                    offset = integer(int(query.get("offset", ["0"])[0]), "offset")
+                    tail = query.get("tail", [None])[0]
+                    tail = None if tail is None else integer(int(tail), "tail")
                     try:
-                        body = read_log(uri, self.server.gcs_token_file)
+                        body, end = log_slice(self.server, uri, offset, tail)
+                    except FileNotFoundError:
+                        raise APIError("The log is not there yet, or has expired", 404)
                     except OSError as exc:
                         raise APIError(f"Could not read the log: {exc}", 502)
-                    return self.reply(body, mime="text/plain; charset=utf-8")
+                    return self.reply(body, mime="text/plain; charset=utf-8",
+                                      headers={"X-Log-Offset": str(end)})
                 elif match[2] == "series":
                     metric = text(query.get("metric", [""])[0], "metric", required=True)
                     get_run(db, match[1])
@@ -457,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch(write=True)
 
 
-def make_server(host, port, db_path, gcs_token_file=None):
+def make_server(host, port, db_path, gcs_token_file=None, log_dir=None):
     with connect(db_path) as db:
         db.execute("PRAGMA journal_mode = WAL")
         db.executescript("""
@@ -497,6 +531,7 @@ def make_server(host, port, db_path, gcs_token_file=None):
     server.db_path = db_path
     server.loopback_only = server.server_address[0] == "127.0.0.1"
     server.gcs_token_file = gcs_token_file
+    server.log_dir = log_dir
     return server
 
 
@@ -518,11 +553,13 @@ def main():
     parser.add_argument("--url", help="server for --import-datasets (default: RUNTRACK_URL or local)")
     parser.add_argument("--gcs-token-file", type=Path,
                         help="file holding a Cloud Storage access token, to serve runs' stored logs")
+    parser.add_argument("--log-dir", type=Path,
+                        help="folder of live run logs, named by runs' local:NAME log pointers")
     args = parser.parse_args()
     if args.import_datasets:
         import_datasets(args.import_datasets, Client(args.url))
         return
-    with make_server(args.host, args.port, args.db, args.gcs_token_file) as server:
+    with make_server(args.host, args.port, args.db, args.gcs_token_file, args.log_dir) as server:
         print(f"Runtrack listening at http://{args.host}:{server.server_port}", flush=True)
         try:
             server.serve_forever()
