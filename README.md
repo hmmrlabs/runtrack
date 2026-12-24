@@ -31,7 +31,11 @@ run.log(100, metrics={"loss": 1.23, "tokens_per_second": 945},
 run.log(101, metrics={"eval_accuracy": 0.74},
         tokens={"input": 512, "output": 128})
 run.finish()  # Also accepts "failed" or "cancelled".
+# On failure, say why and link to the details; the dashboard shows both with the run:
+# run.finish("failed", error=traceback.format_exc(), links={"log": "https://..."})
 ```
+
+- A failed run's `error` keeps its last 20,000 characters, where a traceback ends. `links` maps up to 10 labels to http(s) URLs (also accepted by `Client.start`). Finishing a finished run again with the same status adds links and keeps the first error, so a job supervisor can attach a log or chat link after the run reported its own failure.
 
 - Training tokens are counted separately from inference input and output. Decide whether training counts mean non-padding tokens or only loss-bearing tokens, record that choice in config, and use it consistently.
 - Points are keyed by run, step, and field. Logging the same field at the same step replaces its prior value, so a retry during an active run doesn't double count. Other fields at the same step are untouched. Use a single writer per run (such as rank 0 with aggregated counts).

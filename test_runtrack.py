@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -54,6 +55,37 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(result["tokens"], {"input": "40", "output": "6", "training": "1000"})
         self.assertEqual(self.get(path + "/series?metric=loss")["points"], [[2, 1.5], [10, .5]])
         self.assertEqual([r["id"] for r in self.get("/api/runs?project=evaluation")["runs"]], [run.id])
+
+    def test_failure_reason_and_links(self):
+        run = self.client.start("p", "r", links={"slack": "https://example.slack.com/archives/C1/p1"})
+        with self.assertRaises(HTTPError):
+            self.client.start("p", "bad", links={"x": "javascript:alert(1)"})
+        run.finish("failed", error="x" * 30000 + "Traceback end")
+        run.finish("failed", error="later text is not kept", links={"log": "http://host/log"})
+        with self.assertRaises(HTTPError) as caught:
+            run.finish("completed")
+        self.assertEqual(caught.exception.code, 409)
+        with self.assertRaises(HTTPError):
+            run.finish("failed", links={"bad label!": "https://x"})
+        result = self.get(f"/api/runs/{run.id}")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(len(result["error"]), 20000)
+        self.assertTrue(result["error"].endswith("Traceback end"))
+        self.assertEqual(result["links"], {"slack": "https://example.slack.com/archives/C1/p1",
+                                           "log": "http://host/log"})
+        plain = self.client.start("p", "plain")
+        self.assertEqual(self.get(f"/api/runs/{plain.id}")["links"], {})
+        self.assertEqual(self.get(f"/api/runs/{plain.id}")["error"], "")
+
+    def test_old_database_gains_new_columns(self):
+        self.stop()
+        with sqlite3.connect(self.db) as db:
+            db.execute("ALTER TABLE runs DROP COLUMN error")
+            db.execute("ALTER TABLE runs DROP COLUMN links")
+        self.launch()
+        run = self.client.start("p", "r")
+        run.finish("failed", error="boom")
+        self.assertEqual(self.get(f"/api/runs/{run.id}")["error"], "boom")
 
     def test_invalid_log_is_atomic(self):
         run = self.client.start("project", "run")

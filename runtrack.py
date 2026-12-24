@@ -27,6 +27,9 @@ RUN_PATH = re.compile(r"/api/runs/([a-f0-9]{32})(?:/(log|finish|series))?")
 DATASET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 DATASET_PATH = re.compile(r"/api/datasets/([A-Za-z0-9][A-Za-z0-9._-]{0,127})")
 MAX_RUN_DATASETS = 32
+MAX_ERROR = 20000  # characters of failure text kept, from the end, where a traceback ends
+MAX_LINKS = 10
+LINK_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}")
 
 
 class Client:
@@ -39,11 +42,14 @@ class Client:
         with urlopen(req, timeout=10) as response:
             return json.load(response)
 
-    def start(self, project, name, *, model="", revision="", config=None, datasets=None):
-        """Start a run. `datasets` names registered datasets the run uses."""
+    def start(self, project, name, *, model="", revision="", config=None, datasets=None,
+              links=None):
+        """Start a run. `datasets` names registered datasets the run uses; `links` maps labels to
+        http(s) URLs shown with the run, such as its job log or Slack thread."""
         run = self._post("/api/runs", dict(project=project, name=name, model=model,
                                           revision=revision, config={} if config is None else config,
-                                          datasets=[] if datasets is None else datasets))
+                                          datasets=[] if datasets is None else datasets,
+                                          links={} if links is None else links))
         return Run(self, run["id"])
 
     def dataset(self, name, uri, *, description="", license="", size_bytes=None, files=None,
@@ -65,8 +71,11 @@ class Run:
                           dict(step=step, metrics={} if metrics is None else metrics,
                                tokens={} if tokens is None else tokens))
 
-    def finish(self, status="completed"):
-        self.client._post(f"/api/runs/{self.id}/finish", {"status": status})
+    def finish(self, status="completed", *, error="", links=None):
+        """End the run. `error` says why it failed (the end of a traceback or log is kept);
+        `links` adds labelled URLs. Finishing again with the same status only adds those."""
+        self.client._post(f"/api/runs/{self.id}/finish",
+                          {"status": status, "error": error, "links": {} if links is None else links})
 
 
 def now():
@@ -93,6 +102,27 @@ def dataset_name(value):
     if not isinstance(value, str) or not DATASET_NAME.fullmatch(value):
         raise APIError("Dataset names are 1–128 letters, digits, '.', '_' or '-', starting with a letter or digit")
     return value
+
+
+def links_field(value, existing=None):
+    """Labelled http(s) links, merged over `existing`; rendered as links on the dashboard, so other
+    schemes, which could run script, are refused."""
+    links = dict(existing or {})
+    for label, url in object_field(value, "links").items():
+        if not LINK_LABEL.fullmatch(label):
+            raise APIError("Link labels are 1–40 letters, digits, spaces, '.', '_' or '-'")
+        if not isinstance(url, str) or len(url) > 2000 or not re.fullmatch(r"https?://[^\s]+", url):
+            raise APIError("Links must be http or https URLs up to 2000 characters")
+        links[label] = url
+    if len(links) > MAX_LINKS:
+        raise APIError(f"A run holds at most {MAX_LINKS} links")
+    return links
+
+
+def error_field(value):
+    if not isinstance(value, str):
+        raise APIError("error must be a string")
+    return value[-MAX_ERROR:]
 
 
 def integer(value, field):
@@ -151,9 +181,11 @@ def create_run(db, data):
         "config": json.dumps(object_field(data.get("config", {}), "config")),
         "created_at": now(),
         "status": "running",
+        "links": json.dumps(links_field(data.get("links", {}))),
     }
-    db.execute("""INSERT INTO runs(id, project, name, model, revision, config, created_at, status)
-                  VALUES (:id, :project, :name, :model, :revision, :config, :created_at, :status)""", run)
+    db.execute("""INSERT INTO runs(id, project, name, model, revision, config, created_at, status, links)
+                  VALUES (:id, :project, :name, :model, :revision, :config, :created_at, :status,
+                          :links)""", run)
     for name in datasets:
         if db.execute("SELECT 1 FROM datasets WHERE name = ?", (name,)).fetchone() is None:
             raise APIError(f"Unknown dataset: {name}; register it first", 404)
@@ -231,21 +263,32 @@ def log_step(db, run_id, data):
 
 
 def finish_run(db, run_id, data):
+    """End a run, with an optional failure text and links. Finishing a finished run again with the
+    same status keeps its first error and adds links, so a supervisor can attach a log link after
+    the run reported its own failure."""
     status = data.get("status", "completed")
     if status not in ("completed", "failed", "cancelled"):
         raise APIError("Invalid finish status")
+    error = error_field(data.get("error", ""))
     db.execute("BEGIN IMMEDIATE")
-    current = get_run(db, run_id)["status"]
+    run = get_run(db, run_id)
+    current = run["status"]
     if current != "running" and current != status:
         raise APIError("Run has already finished with a different status", 409)
+    links = json.dumps(links_field(data.get("links", {}), json.loads(run["links"])))
     if current == "running":
-        db.execute("UPDATE runs SET status = ?, finished_at = ? WHERE id = ?", (status, now(), run_id))
+        db.execute("UPDATE runs SET status = ?, finished_at = ?, error = ?, links = ? WHERE id = ?",
+                   (status, now(), error, links, run_id))
+    else:
+        db.execute("UPDATE runs SET error = CASE WHEN error = '' THEN ? ELSE error END, links = ? "
+                   "WHERE id = ?", (error, links, run_id))
     return {"ok": True}
 
 
 def run_details(db, run_id):
     run = get_run(db, run_id)
     run["config"] = json.loads(run["config"])
+    run["links"] = json.loads(run["links"])
     run["metrics"] = [r[0] for r in db.execute(
         "SELECT DISTINCT name FROM points WHERE run_id = ? AND kind = 'metric' ORDER BY name", (run_id,)
     )]
@@ -395,6 +438,13 @@ def make_server(host, port, db_path):
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS run_datasets_dataset ON run_datasets(dataset);
         """)
+        # Columns added after the first release; CREATE TABLE IF NOT EXISTS leaves old tables as
+        # they are.
+        columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+        for column, definition in (("error", "TEXT NOT NULL DEFAULT ''"),
+                                   ("links", "TEXT NOT NULL DEFAULT '{}'")):
+            if column not in columns:
+                db.execute(f"ALTER TABLE runs ADD COLUMN {column} {definition}")
     server = ThreadingHTTPServer((host, port), Handler)
     server.db_path = db_path
     server.loopback_only = server.server_address[0] == "127.0.0.1"

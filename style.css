@@ -23,3 +23,5 @@ pre { white-space: pre-wrap; font-size: .85rem; }
 svg { width: 100%; max-width: 60rem; height: auto; display: block; }
 svg text { font-size: 13px; fill: #172236; }
 #chart ul { display: flex; gap: .75rem 1.5rem; flex-wrap: wrap; }
+.error summary { color: #b24020; font-weight: 600; }
+.error pre { max-height: 20rem; overflow: auto; border-left: 3px solid #b24020; padding-left: .5rem; }

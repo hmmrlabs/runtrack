@@ -116,8 +116,26 @@ function card(run) {
   remove.type = "button";
   remove.onclick = () => { selected.delete(run.id); listRuns(); compare(); };
   const data = node("p", run.datasets.length ? `Datasets: ${run.datasets.join(", ")}` : "No datasets linked");
-  article.append(node("h3", `${run.project} / ${run.name}`), node("p", model), node("p", run.status),
-    data, tokenList, config, remove);
+  const links = node("p");
+  for (const [label, url] of Object.entries(run.links || {})) {
+    const a = node("a", label);
+    // The server accepts only http(s) URLs; check again before making one clickable.
+    if (!/^https?:\/\//.test(url)) continue;
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    links.append(a, " ");
+  }
+  article.append(node("h3", `${run.project} / ${run.name}`), node("p", model), node("p", run.status));
+  if (run.error) {
+    const why = node("details");
+    why.open = true;
+    why.className = "error";
+    why.append(node("summary", "Why it failed"), node("pre", run.error));
+    article.append(why);
+  }
+  if (links.childNodes.length) article.append(links);
+  article.append(data, tokenList, config, remove);
   return article;
 }
 
