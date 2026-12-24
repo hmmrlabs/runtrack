@@ -5,16 +5,18 @@ Load a dataset manifest:      runtrack.py --import-datasets datasets.toml [--url
 """
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import gzip
 import json
 import math
 from pathlib import Path
 import re
 import sqlite3
 import tomllib
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import quote, urlsplit, parse_qs
 from urllib.request import Request, urlopen
 from uuid import uuid4
 import os
@@ -23,7 +25,9 @@ import os
 TOKEN_FIELDS = {"input", "output", "training"}
 MAX_INT = (1 << 53) - 1  # Integers that round-trip through the browser.
 MAX_BODY = 256 * 1024
-RUN_PATH = re.compile(r"/api/runs/([a-f0-9]{32})(?:/(log|finish|series))?")
+RUN_PATH = re.compile(r"/api/runs/([a-f0-9]{32})(?:/(log|finish|series|output))?")
+LOG_URI = re.compile(r"gs://([a-z0-9][a-z0-9._-]{1,61}[a-z0-9])/(\S{1,1024})")
+MAX_LOG = 32 * 2**20  # bytes of a stored log served, from the end
 DATASET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 DATASET_PATH = re.compile(r"/api/datasets/([A-Za-z0-9][A-Za-z0-9._-]{0,127})")
 MAX_RUN_DATASETS = 32
@@ -71,11 +75,14 @@ class Run:
                           dict(step=step, metrics={} if metrics is None else metrics,
                                tokens={} if tokens is None else tokens))
 
-    def finish(self, status="completed", *, error="", links=None):
+    def finish(self, status="completed", *, error="", links=None, log=""):
         """End the run. `error` says why it failed (the end of a traceback or log is kept);
-        `links` adds labelled URLs. Finishing again with the same status only adds those."""
-        self.client._post(f"/api/runs/{self.id}/finish",
-                          {"status": status, "error": error, "links": {} if links is None else links})
+        `links` adds labelled URLs; `log` is a gs://bucket/object holding the full output, served
+        at /api/runs/ID/output. Finishing again with the same status only adds those."""
+        body = {"status": status, "error": error, "links": {} if links is None else links}
+        if log:
+            body["log"] = log
+        self.client._post(f"/api/runs/{self.id}/finish", body)
 
 
 def now():
@@ -117,6 +124,33 @@ def links_field(value, existing=None):
     if len(links) > MAX_LINKS:
         raise APIError(f"A run holds at most {MAX_LINKS} links")
     return links
+
+
+def log_field(value):
+    """Where the run's full output is kept, as gs://bucket/object (gzip if it ends in .gz)."""
+    if value == "":
+        return ""
+    if not isinstance(value, str) or not LOG_URI.fullmatch(value):
+        raise APIError("log must be a gs://bucket/object URI")
+    return value
+
+
+def read_log(uri, token_file):
+    """The end of a log kept in Cloud Storage, unzipped, fetched with the access token in
+    token_file (refreshed by the host). Only the last MAX_LOG bytes are returned."""
+    bucket, name = LOG_URI.fullmatch(uri).groups()
+    token = Path(token_file).read_text().strip()
+    request = Request(f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{quote(name, safe='')}"
+                      "?alt=media", headers={"Authorization": f"Bearer {token}"})
+    with urlopen(request, timeout=30) as response:
+        stream = gzip.GzipFile(fileobj=response) if name.endswith(".gz") else response
+        tail, size = deque(), 0
+        while chunk := stream.read(1 << 20):
+            tail.append(chunk)
+            size += len(chunk)
+            while size - len(tail[0]) >= MAX_LOG:
+                size -= len(tail.popleft())
+    return b"".join(tail)[-MAX_LOG:]
 
 
 def error_field(value):
@@ -270,6 +304,7 @@ def finish_run(db, run_id, data):
     if status not in ("completed", "failed", "cancelled"):
         raise APIError("Invalid finish status")
     error = error_field(data.get("error", ""))
+    log = log_field(data.get("log", ""))
     db.execute("BEGIN IMMEDIATE")
     run = get_run(db, run_id)
     current = run["status"]
@@ -277,11 +312,12 @@ def finish_run(db, run_id, data):
         raise APIError("Run has already finished with a different status", 409)
     links = json.dumps(links_field(data.get("links", {}), json.loads(run["links"])))
     if current == "running":
-        db.execute("UPDATE runs SET status = ?, finished_at = ?, error = ?, links = ? WHERE id = ?",
-                   (status, now(), error, links, run_id))
+        db.execute("UPDATE runs SET status = ?, finished_at = ?, error = ?, links = ?, log_uri = ? "
+                   "WHERE id = ?", (status, now(), error, links, log, run_id))
     else:
-        db.execute("UPDATE runs SET error = CASE WHEN error = '' THEN ? ELSE error END, links = ? "
-                   "WHERE id = ?", (error, links, run_id))
+        db.execute("UPDATE runs SET error = CASE WHEN error = '' THEN ? ELSE error END, links = ?, "
+                   "log_uri = CASE WHEN ? = '' THEN log_uri ELSE ? END WHERE id = ?",
+                   (error, links, log, log, run_id))
     return {"ok": True}
 
 
@@ -367,6 +403,17 @@ class Handler(BaseHTTPRequestHandler):
                     status = 200
                 elif not match[2]:
                     result, status = run_details(db, match[1]), 200
+                elif match[2] == "output":
+                    uri = get_run(db, match[1])["log_uri"]
+                    if not uri:
+                        raise APIError("This run has no stored log", 404)
+                    if not self.server.gcs_token_file:
+                        raise APIError("This server cannot read stored logs (no --gcs-token-file)", 503)
+                    try:
+                        body = read_log(uri, self.server.gcs_token_file)
+                    except OSError as exc:
+                        raise APIError(f"Could not read the log: {exc}", 502)
+                    return self.reply(body, mime="text/plain; charset=utf-8")
                 elif match[2] == "series":
                     metric = text(query.get("metric", [""])[0], "metric", required=True)
                     get_run(db, match[1])
@@ -410,7 +457,7 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch(write=True)
 
 
-def make_server(host, port, db_path):
+def make_server(host, port, db_path, gcs_token_file=None):
     with connect(db_path) as db:
         db.execute("PRAGMA journal_mode = WAL")
         db.executescript("""
@@ -442,12 +489,14 @@ def make_server(host, port, db_path):
         # they are.
         columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
         for column, definition in (("error", "TEXT NOT NULL DEFAULT ''"),
-                                   ("links", "TEXT NOT NULL DEFAULT '{}'")):
+                                   ("links", "TEXT NOT NULL DEFAULT '{}'"),
+                                   ("log_uri", "TEXT NOT NULL DEFAULT ''")):
             if column not in columns:
                 db.execute(f"ALTER TABLE runs ADD COLUMN {column} {definition}")
     server = ThreadingHTTPServer((host, port), Handler)
     server.db_path = db_path
     server.loopback_only = server.server_address[0] == "127.0.0.1"
+    server.gcs_token_file = gcs_token_file
     return server
 
 
@@ -467,11 +516,13 @@ def main():
     parser.add_argument("--import-datasets", type=Path, metavar="TOML",
                         help="register each [datasets.NAME] table with a running server, then exit")
     parser.add_argument("--url", help="server for --import-datasets (default: RUNTRACK_URL or local)")
+    parser.add_argument("--gcs-token-file", type=Path,
+                        help="file holding a Cloud Storage access token, to serve runs' stored logs")
     args = parser.parse_args()
     if args.import_datasets:
         import_datasets(args.import_datasets, Client(args.url))
         return
-    with make_server(args.host, args.port, args.db) as server:
+    with make_server(args.host, args.port, args.db, args.gcs_token_file) as server:
         print(f"Runtrack listening at http://{args.host}:{server.server_port}", flush=True)
         try:
             server.serve_forever()
