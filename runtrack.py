@@ -1,15 +1,22 @@
-"""Runtrack: a small, dependency-free experiment tracker."""
+"""Runtrack: a small, dependency-free experiment tracker.
+
+Serve the dashboard and API:  runtrack.py --db runs.sqlite3
+Load a dataset manifest:      runtrack.py --import-datasets datasets.toml [--url URL]
+"""
 
 import argparse
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import gzip
 import json
 import math
 from pathlib import Path
 import re
 import sqlite3
-from urllib.parse import urlsplit, parse_qs
+import tomllib
+from urllib.parse import quote, urlsplit, parse_qs
 from urllib.request import Request, urlopen
 from uuid import uuid4
 import os
@@ -18,7 +25,17 @@ import os
 TOKEN_FIELDS = {"input", "output", "training"}
 MAX_INT = (1 << 53) - 1  # Integers that round-trip through the browser.
 MAX_BODY = 256 * 1024
-RUN_PATH = re.compile(r"/api/runs/([a-f0-9]{32})(?:/(log|finish|series))?")
+RUN_PATH = re.compile(r"/api/runs/([a-f0-9]{32})(?:/(log|finish|series|output))?")
+LOG_URI = re.compile(r"gs://([a-z0-9][a-z0-9._-]{1,61}[a-z0-9])/(\S{1,1024})")
+LOCAL_LOG = re.compile(r"local:([A-Za-z0-9][A-Za-z0-9._-]{0,199})")
+MAX_CHUNK = 1 << 20  # bytes of a log returned per request
+MAX_LOG = 32 * 2**20  # bytes of a stored log served, from the end
+DATASET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+DATASET_PATH = re.compile(r"/api/datasets/([A-Za-z0-9][A-Za-z0-9._-]{0,127})")
+MAX_RUN_DATASETS = 32
+MAX_ERROR = 20000  # characters of failure text kept, from the end, where a traceback ends
+MAX_LINKS = 10
+LINK_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}")
 
 
 class Client:
@@ -31,10 +48,23 @@ class Client:
         with urlopen(req, timeout=10) as response:
             return json.load(response)
 
-    def start(self, project, name, *, model="", revision="", config=None):
+    def start(self, project, name, *, model="", revision="", config=None, datasets=None,
+              links=None):
+        """Start a run. `datasets` names registered datasets the run uses; `links` maps labels to
+        http(s) URLs shown with the run, such as its job log or Slack thread."""
         run = self._post("/api/runs", dict(project=project, name=name, model=model,
-                                          revision=revision, config={} if config is None else config))
+                                          revision=revision, config={} if config is None else config,
+                                          datasets=[] if datasets is None else datasets,
+                                          links={} if links is None else links))
         return Run(self, run["id"])
+
+    def dataset(self, name, uri, *, description="", license="", size_bytes=None, files=None,
+                metadata=None):
+        """Register a dataset, or replace the entry with this name. Runtrack stores only the
+        pointer and facts about the data, not the data."""
+        return self._post("/api/datasets", dict(
+            name=name, uri=uri, description=description, license=license, size_bytes=size_bytes,
+            files=files, metadata={} if metadata is None else metadata))
 
 
 class Run:
@@ -47,8 +77,15 @@ class Run:
                           dict(step=step, metrics={} if metrics is None else metrics,
                                tokens={} if tokens is None else tokens))
 
-    def finish(self, status="completed"):
-        self.client._post(f"/api/runs/{self.id}/finish", {"status": status})
+    def finish(self, status="completed", *, error="", links=None, log=""):
+        """End the run. `error` says why it failed (the end of a traceback or log is kept);
+        `links` adds labelled URLs; `log` points at the full output (local:NAME or
+        gs://bucket/object), served at /api/runs/ID/output. Finishing again with the same status
+        only adds those."""
+        body = {"status": status, "error": error, "links": {} if links is None else links}
+        if log:
+            body["log"] = log
+        self.client._post(f"/api/runs/{self.id}/finish", body)
 
 
 def now():
@@ -61,10 +98,90 @@ class APIError(Exception):
         self.status = status
 
 
-def text(value, field, *, required=False):
-    if not isinstance(value, str) or len(value) > 250 or (required and not value.strip()):
-        raise APIError(f"{field} must be a {'nonempty ' if required else ''}string up to 250 characters")
+def text(value, field, *, required=False, limit=250):
+    if not isinstance(value, str) or len(value) > limit or (required and not value.strip()):
+        raise APIError(f"{field} must be a {'nonempty ' if required else ''}string up to {limit} characters")
     return value
+
+
+def optional_integer(value, field):
+    return None if value is None else integer(value, field)
+
+
+def dataset_name(value):
+    if not isinstance(value, str) or not DATASET_NAME.fullmatch(value):
+        raise APIError("Dataset names are 1–128 letters, digits, '.', '_' or '-', starting with a letter or digit")
+    return value
+
+
+def links_field(value, existing=None):
+    """Labelled http(s) links, merged over `existing`; rendered as links on the dashboard, so other
+    schemes, which could run script, are refused."""
+    links = dict(existing or {})
+    for label, url in object_field(value, "links").items():
+        if not LINK_LABEL.fullmatch(label):
+            raise APIError("Link labels are 1–40 letters, digits, spaces, '.', '_' or '-'")
+        if not isinstance(url, str) or len(url) > 2000 or not re.fullmatch(r"https?://[^\s]+", url):
+            raise APIError("Links must be http or https URLs up to 2000 characters")
+        links[label] = url
+    if len(links) > MAX_LINKS:
+        raise APIError(f"A run holds at most {MAX_LINKS} links")
+    return links
+
+
+def log_field(value):
+    """Where the run's output is: local:NAME, a file in the server's --log-dir that may still be
+    growing, or gs://bucket/object (gzip if it ends in .gz) once archived."""
+    if value == "":
+        return ""
+    if not isinstance(value, str) or not (LOG_URI.fullmatch(value) or LOCAL_LOG.fullmatch(value)):
+        raise APIError("log must be local:NAME or a gs://bucket/object URI")
+    return value
+
+
+def log_slice(server, uri, offset, tail):
+    """Bytes of a run's output from `offset` (or its last `tail` bytes), at most MAX_CHUNK, and
+    the offset to ask for next. A local log is read as it grows, so polling shows it live."""
+    local = LOCAL_LOG.fullmatch(uri)
+    if local:
+        if not server.log_dir:
+            raise APIError("This server cannot read local logs (no --log-dir)", 503)
+        path = Path(server.log_dir) / local[1]
+        with path.open("rb") as file:
+            size = path.stat().st_size
+            start = max(0, size - tail) if tail is not None else min(offset, size)
+            file.seek(start)
+            data = file.read(MAX_CHUNK)
+        return data, start + len(data)
+    if not server.gcs_token_file:
+        raise APIError("This server cannot read stored logs (no --gcs-token-file)", 503)
+    data = read_log(uri, server.gcs_token_file)
+    start = max(0, len(data) - tail) if tail is not None else min(offset, len(data))
+    return data[start:start + MAX_CHUNK], start + len(data[start:start + MAX_CHUNK])
+
+
+def read_log(uri, token_file):
+    """The end of a log kept in Cloud Storage, unzipped, fetched with the access token in
+    token_file (refreshed by the host). Only the last MAX_LOG bytes are returned."""
+    bucket, name = LOG_URI.fullmatch(uri).groups()
+    token = Path(token_file).read_text().strip()
+    request = Request(f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{quote(name, safe='')}"
+                      "?alt=media", headers={"Authorization": f"Bearer {token}"})
+    with urlopen(request, timeout=30) as response:
+        stream = gzip.GzipFile(fileobj=response) if name.endswith(".gz") else response
+        tail, size = deque(), 0
+        while chunk := stream.read(1 << 20):
+            tail.append(chunk)
+            size += len(chunk)
+            while size - len(tail[0]) >= MAX_LOG:
+                size -= len(tail.popleft())
+    return b"".join(tail)[-MAX_LOG:]
+
+
+def error_field(value):
+    if not isinstance(value, str):
+        raise APIError("error must be a string")
+    return value[-MAX_ERROR:]
 
 
 def integer(value, field):
@@ -110,6 +227,10 @@ def get_run(db, run_id):
 
 
 def create_run(db, data):
+    datasets = data.get("datasets", [])
+    if not isinstance(datasets, list) or len(datasets) > MAX_RUN_DATASETS:
+        raise APIError(f"datasets must be a list of up to {MAX_RUN_DATASETS} dataset names")
+    datasets = sorted({dataset_name(name) for name in datasets})
     run = {
         "id": uuid4().hex,
         "project": text(data.get("project"), "project", required=True),
@@ -119,10 +240,62 @@ def create_run(db, data):
         "config": json.dumps(object_field(data.get("config", {}), "config")),
         "created_at": now(),
         "status": "running",
+        "links": json.dumps(links_field(data.get("links", {}))),
+        "log_uri": log_field(data.get("log", "")),
     }
-    db.execute("""INSERT INTO runs(id, project, name, model, revision, config, created_at, status)
-                  VALUES (:id, :project, :name, :model, :revision, :config, :created_at, :status)""", run)
+    db.execute("""INSERT INTO runs(id, project, name, model, revision, config, created_at, status, links,
+                                   log_uri)
+                  VALUES (:id, :project, :name, :model, :revision, :config, :created_at, :status,
+                          :links, :log_uri)""", run)
+    for name in datasets:
+        if db.execute("SELECT 1 FROM datasets WHERE name = ?", (name,)).fetchone() is None:
+            raise APIError(f"Unknown dataset: {name}; register it first", 404)
+        db.execute("INSERT INTO run_datasets(run_id, dataset) VALUES (?, ?)", (run["id"], name))
     return {"id": run["id"]}
+
+
+def upsert_dataset(db, data):
+    row = {
+        "name": dataset_name(data.get("name")),
+        "uri": text(data.get("uri"), "uri", required=True, limit=1000),
+        "description": text(data.get("description", ""), "description", limit=4000),
+        "license": text(data.get("license", ""), "license"),
+        "size_bytes": optional_integer(data.get("size_bytes"), "size_bytes"),
+        "files": optional_integer(data.get("files"), "files"),
+        "metadata": json.dumps(object_field(data.get("metadata", {}), "metadata")),
+        "updated_at": now(),
+    }
+    db.execute("""INSERT INTO datasets(name, uri, description, license, size_bytes, files, metadata, updated_at)
+                  VALUES (:name, :uri, :description, :license, :size_bytes, :files, :metadata, :updated_at)
+                  ON CONFLICT (name) DO UPDATE SET uri = excluded.uri, description = excluded.description,
+                  license = excluded.license, size_bytes = excluded.size_bytes, files = excluded.files,
+                  metadata = excluded.metadata, updated_at = excluded.updated_at""", row)
+    return {"name": row["name"]}
+
+
+def dataset_row(row):
+    dataset = dict(row)
+    dataset["metadata"] = json.loads(dataset["metadata"])
+    return dataset
+
+
+def list_datasets(db):
+    rows = db.execute("""SELECT d.*, COUNT(rd.run_id) AS runs FROM datasets d
+                         LEFT JOIN run_datasets rd ON rd.dataset = d.name
+                         GROUP BY d.name ORDER BY d.name""").fetchall()
+    return {"datasets": [dataset_row(r) for r in rows]}
+
+
+def dataset_details(db, name):
+    row = db.execute("SELECT * FROM datasets WHERE name = ?", (name,)).fetchone()
+    if row is None:
+        raise APIError("Dataset not found", 404)
+    dataset = dataset_row(row)
+    dataset["runs"] = [dict(r) for r in db.execute(
+        """SELECT r.id, r.project, r.name, r.status, r.created_at FROM run_datasets rd
+           JOIN runs r ON r.id = rd.run_id WHERE rd.dataset = ?
+           ORDER BY r.created_at DESC LIMIT 100""", (name,))]
+    return dataset
 
 
 def log_step(db, run_id, data):
@@ -151,21 +324,35 @@ def log_step(db, run_id, data):
 
 
 def finish_run(db, run_id, data):
+    """End a run, with an optional failure text and links. Finishing a finished run again with the
+    same status keeps its first error and adds links, so a supervisor can attach a log link after
+    the run reported its own failure."""
     status = data.get("status", "completed")
     if status not in ("completed", "failed", "cancelled"):
         raise APIError("Invalid finish status")
+    error = error_field(data.get("error", ""))
+    log = log_field(data.get("log", ""))
     db.execute("BEGIN IMMEDIATE")
-    current = get_run(db, run_id)["status"]
+    run = get_run(db, run_id)
+    current = run["status"]
     if current != "running" and current != status:
         raise APIError("Run has already finished with a different status", 409)
+    links = json.dumps(links_field(data.get("links", {}), json.loads(run["links"])))
     if current == "running":
-        db.execute("UPDATE runs SET status = ?, finished_at = ? WHERE id = ?", (status, now(), run_id))
+        db.execute("UPDATE runs SET status = ?, finished_at = ?, error = ?, links = ?, "
+                   "log_uri = CASE WHEN ? = '' THEN log_uri ELSE ? END WHERE id = ?",
+                   (status, now(), error, links, log, log, run_id))
+    else:
+        db.execute("UPDATE runs SET error = CASE WHEN error = '' THEN ? ELSE error END, links = ?, "
+                   "log_uri = CASE WHEN ? = '' THEN log_uri ELSE ? END WHERE id = ?",
+                   (error, links, log, log, run_id))
     return {"ok": True}
 
 
 def run_details(db, run_id):
     run = get_run(db, run_id)
     run["config"] = json.loads(run["config"])
+    run["links"] = json.loads(run["links"])
     run["metrics"] = [r[0] for r in db.execute(
         "SELECT DISTINCT name FROM points WHERE run_id = ? AND kind = 'metric' ORDER BY name", (run_id,)
     )]
@@ -175,13 +362,17 @@ def run_details(db, run_id):
                                   (run_id,)):
         totals[name] += value
     run["tokens"] = {name: str(total) for name, total in totals.items()}
+    run["datasets"] = [r[0] for r in db.execute(
+        "SELECT dataset FROM run_datasets WHERE run_id = ? ORDER BY dataset", (run_id,))]
     return run
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, data, status=200, mime="application/json; charset=utf-8"):
+    def reply(self, data, status=200, mime="application/json; charset=utf-8", headers=None):
         body = data if isinstance(data, bytes) else json.dumps(data, allow_nan=False).encode()
         self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -208,18 +399,21 @@ class Handler(BaseHTTPRequestHandler):
                 }[url.path]
                 return self.reply(Path(__file__).with_name(name).read_bytes(), mime=mime + "; charset=utf-8")
             match = RUN_PATH.fullmatch(url.path)
-            if url.path != "/api/runs" and not match:
+            dataset = DATASET_PATH.fullmatch(url.path)
+            if url.path not in ("/api/runs", "/api/datasets") and not match and not dataset:
                 raise APIError("Not found", 404)
             with connect(self.server.db_path) as db:
-                if write:
-                    if self.headers.get_content_type() != "application/json":
-                        raise APIError("Expected application/json", 415)
-                    length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < length <= MAX_BODY:
-                        raise APIError("Body must be between 1 byte and 256 KiB", 413)
-                    data = object_field(json.loads(self.rfile.read(length).decode("utf-8"),
-                                                   parse_float=strict_float, parse_constant=reject_constant),
-                                        "request")
+                if url.path == "/api/datasets" or dataset:
+                    if write and not dataset:
+                        result, status = upsert_dataset(db, self.json_body()), 200
+                    elif write:
+                        raise APIError("Method not allowed", 405)
+                    elif dataset:
+                        result, status = dataset_details(db, dataset[1]), 200
+                    else:
+                        result, status = list_datasets(db), 200
+                elif write:
+                    data = self.json_body()
                     if not match:
                         result, status = create_run(db, data), 201
                     elif match[2] in ("log", "finish"):
@@ -239,6 +433,21 @@ class Handler(BaseHTTPRequestHandler):
                     status = 200
                 elif not match[2]:
                     result, status = run_details(db, match[1]), 200
+                elif match[2] == "output":
+                    uri = get_run(db, match[1])["log_uri"]
+                    if not uri:
+                        raise APIError("This run has no log", 404)
+                    offset = integer(int(query.get("offset", ["0"])[0]), "offset")
+                    tail = query.get("tail", [None])[0]
+                    tail = None if tail is None else integer(int(tail), "tail")
+                    try:
+                        body, end = log_slice(self.server, uri, offset, tail)
+                    except FileNotFoundError:
+                        raise APIError("The log is not there yet, or has expired", 404)
+                    except OSError as exc:
+                        raise APIError(f"Could not read the log: {exc}", 502)
+                    return self.reply(body, mime="text/plain; charset=utf-8",
+                                      headers={"X-Log-Offset": str(end)})
                 elif match[2] == "series":
                     metric = text(query.get("metric", [""])[0], "metric", required=True)
                     get_run(db, match[1])
@@ -261,6 +470,16 @@ class Handler(BaseHTTPRequestHandler):
             self.log_error("Database operation failed")
             self.reply({"error": "Database unavailable"}, 503)
 
+    def json_body(self):
+        if self.headers.get_content_type() != "application/json":
+            raise APIError("Expected application/json", 415)
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 < length <= MAX_BODY:
+            raise APIError("Body must be between 1 byte and 256 KiB", 413)
+        return object_field(json.loads(self.rfile.read(length).decode("utf-8"),
+                                       parse_float=strict_float, parse_constant=reject_constant),
+                            "request")
+
     def setup(self):
         self.request.settimeout(30)
         super().setup()
@@ -272,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch(write=True)
 
 
-def make_server(host, port, db_path):
+def make_server(host, port, db_path, gcs_token_file=None, log_dir=None):
     with connect(db_path) as db:
         db.execute("PRAGMA journal_mode = WAL")
         db.executescript("""
@@ -288,11 +507,40 @@ def make_server(host, port, db_path):
                 kind TEXT NOT NULL, name TEXT NOT NULL, step INTEGER NOT NULL, value NOT NULL,
                 PRIMARY KEY (run_id, kind, name, step)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS datasets (
+                name TEXT PRIMARY KEY, uri TEXT NOT NULL, description TEXT NOT NULL,
+                license TEXT NOT NULL, size_bytes INTEGER, files INTEGER, metadata TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS run_datasets (
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                dataset TEXT NOT NULL REFERENCES datasets(name),
+                PRIMARY KEY (run_id, dataset)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS run_datasets_dataset ON run_datasets(dataset);
         """)
+        # Columns added after the first release; CREATE TABLE IF NOT EXISTS leaves old tables as
+        # they are.
+        columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+        for column, definition in (("error", "TEXT NOT NULL DEFAULT ''"),
+                                   ("links", "TEXT NOT NULL DEFAULT '{}'"),
+                                   ("log_uri", "TEXT NOT NULL DEFAULT ''")):
+            if column not in columns:
+                db.execute(f"ALTER TABLE runs ADD COLUMN {column} {definition}")
     server = ThreadingHTTPServer((host, port), Handler)
     server.db_path = db_path
     server.loopback_only = server.server_address[0] == "127.0.0.1"
+    server.gcs_token_file = gcs_token_file
+    server.log_dir = log_dir
     return server
+
+
+def import_datasets(path, client):
+    """Register every [datasets.NAME] table in a TOML manifest; keys match Client.dataset()."""
+    manifest = tomllib.loads(path.read_text())
+    for name, fields in manifest["datasets"].items():
+        client.dataset(name, **fields)
+        print(f"registered {name}")
 
 
 def main():
@@ -300,8 +548,18 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", type=Path, default=Path("runs.sqlite3"))
+    parser.add_argument("--import-datasets", type=Path, metavar="TOML",
+                        help="register each [datasets.NAME] table with a running server, then exit")
+    parser.add_argument("--url", help="server for --import-datasets (default: RUNTRACK_URL or local)")
+    parser.add_argument("--gcs-token-file", type=Path,
+                        help="file holding a Cloud Storage access token, to serve runs' stored logs")
+    parser.add_argument("--log-dir", type=Path,
+                        help="folder of live run logs, named by runs' local:NAME log pointers")
     args = parser.parse_args()
-    with make_server(args.host, args.port, args.db) as server:
+    if args.import_datasets:
+        import_datasets(args.import_datasets, Client(args.url))
+        return
+    with make_server(args.host, args.port, args.db, args.gcs_token_file, args.log_dir) as server:
         print(f"Runtrack listening at http://{args.host}:{server.server_port}", flush=True)
         try:
             server.serve_forever()
