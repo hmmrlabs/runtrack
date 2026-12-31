@@ -56,6 +56,9 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(result["tokens"], {"input": "40", "output": "6", "training": "1000"})
         self.assertEqual(self.get(path + "/series?metric=loss")["points"], [[2, 1.5], [10, .5]])
         self.assertEqual([r["id"] for r in self.get("/api/runs?project=evaluation")["runs"]], [run.id])
+        self.assertIsNotNone(self.get("/api/runs?project=evaluation")["runs"][0]["finished_at"])
+        projects = self.get("/api/projects")["projects"]
+        self.assertEqual([(p["name"], p["runs"]) for p in projects], [("other", 1), ("evaluation", 1)])
 
     def test_failure_reason_and_links(self):
         run = self.client.start("p", "r", links={"slack": "https://example.slack.com/archives/C1/p1"})

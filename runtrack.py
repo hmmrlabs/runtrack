@@ -459,10 +459,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(Path(__file__).with_name(name).read_bytes(), mime=mime + "; charset=utf-8")
             match = RUN_PATH.fullmatch(url.path)
             dataset = DATASET_PATH.fullmatch(url.path)
-            if url.path not in ("/api/runs", "/api/datasets") and not match and not dataset:
+            if url.path not in ("/api/runs", "/api/datasets", "/api/projects") and not match and not dataset:
                 raise APIError("Not found", 404)
             with connect(self.server.db_path) as db:
-                if url.path == "/api/datasets" or dataset:
+                if url.path == "/api/projects":
+                    if write:
+                        raise APIError("Method not allowed", 405)
+                    rows = db.execute("""SELECT project AS name, COUNT(*) AS runs,
+                                                MAX(created_at) AS latest FROM runs
+                                         GROUP BY project ORDER BY latest DESC""").fetchall()
+                    result, status = {"projects": [dict(r) for r in rows]}, 200
+                elif url.path == "/api/datasets" or dataset:
                     if write and not dataset:
                         result, status = upsert_dataset(db, self.json_body()), 200
                     elif write:
@@ -483,8 +490,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif not match:
                     offset = integer(int(query.get("offset", ["0"])[0]), "offset")
                     project = query.get("project", [""])[0]
-                    rows = db.execute("""SELECT id, project, name, model, revision, status, created_at
-                                         FROM runs WHERE (? = '' OR project = ?)
+                    rows = db.execute("""SELECT id, project, name, model, revision, status, created_at,
+                                                finished_at FROM runs WHERE (? = '' OR project = ?)
                                          ORDER BY created_at DESC, id DESC LIMIT 101 OFFSET ?""",
                                       (project, project, offset)).fetchall()
                     result = {"runs": [dict(r) for r in rows[:100]],
