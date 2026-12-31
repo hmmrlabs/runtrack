@@ -44,6 +44,21 @@ run.finish()  # Also accepts "failed" or "cancelled".
 - Token totals always include all logged steps. Charts show the latest 2,000 points per run/metric; earlier points stay in SQLite.
 - Use `Client(url=...)` or `RUNTRACK_URL` to change the server address. The client logs synchronously; log at intervals rather than on every batch for fast loops.
 
+## Images
+
+A run can show pictures, such as renders, contact sheets or sample predictions. Keep them in Cloud Storage and attach a labelled pointer; the database stores only the pointer.
+
+```python
+run.finish(images={
+    "clip01/contact sheet": "gs://your-bucket/renders/clip01/contact_sheet.png",
+    "clip02/frame 12": "gs://your-bucket/renders/clip02/0012.jpg",
+})
+```
+
+- `images` is accepted by `start` and `finish`, merged like `links`, so a finished run can gain images by finishing again with the same status. A run holds up to 32.
+- Pointers are `gs://bucket/object` ending `.png`, `.jpg`, `.jpeg`, `.webp` or `.gif`. SVG is refused because it can carry script. Labels are 1–80 letters, digits, spaces, `.`, `_`, `-` or `/`.
+- `GET /api/runs/ID/image?label=LABEL` fetches the picture with the token in `--gcs-token-file` and serves it whole, up to 32 MiB; a larger one is refused rather than cut. The dashboard shows a run's images in a grid; click one to open it full size.
+
 ## Link to runs
 
 The dashboard keeps the runs being compared in its address: `/?run=<id>` opens one run (its
@@ -73,7 +88,7 @@ ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 user@tracker-host
 
 Then point both the client and browser at their local `127.0.0.1:8765`. Everyone with access can read and write all projects. For wider access, put the service behind an authenticated HTTPS proxy that sends `Host: 127.0.0.1` upstream. Don't put credentials or raw private examples in run config. To back up a live database, use SQLite's backup API or the `sqlite3` CLI's `.backup` command rather than copying the live main file alone.
 
-This MVP covers run metadata, scalar charts, token totals, and status. It does not store checkpoints, datasets, or other artifacts.
+This MVP covers run metadata, scalar charts, token totals, status, and pointers to logs and images. It does not store checkpoints, datasets, or other artifacts.
 
 For the proposed W&B SDK adapter, see the [compatibility plan](wandb-compatibility.md). The current client is not a drop-in replacement for `wandb`.
 

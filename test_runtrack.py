@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 from urllib.error import HTTPError
+from urllib.parse import quote, unquote
 from urllib.request import Request, urlopen
 
 from runtrack import Client, MAX_INT, import_datasets, make_server
@@ -58,8 +59,9 @@ class TrackerTests(unittest.TestCase):
 
     def test_failure_reason_and_links(self):
         run = self.client.start("p", "r", links={"slack": "https://example.slack.com/archives/C1/p1"})
-        with self.assertRaises(HTTPError):
+        with self.assertRaises(HTTPError) as caught:
             self.client.start("p", "bad", links={"x": "javascript:alert(1)"})
+        self.assertIn("Links must be http or https URLs", str(caught.exception))
         run.finish("failed", error="x" * 30000 + "Traceback end")
         run.finish("failed", error="later text is not kept", links={"log": "http://host/log"})
         with self.assertRaises(HTTPError) as caught:
@@ -149,10 +151,12 @@ class TrackerTests(unittest.TestCase):
             db.execute("ALTER TABLE runs DROP COLUMN error")
             db.execute("ALTER TABLE runs DROP COLUMN links")
             db.execute("ALTER TABLE runs DROP COLUMN log_uri")
+            db.execute("ALTER TABLE runs DROP COLUMN images")
         self.launch()
         run = self.client.start("p", "r")
-        run.finish("failed", error="boom")
+        run.finish("failed", error="boom", images={"sheet": "gs://bkt/sheet.png"})
         self.assertEqual(self.get(f"/api/runs/{run.id}")["error"], "boom")
+        self.assertEqual(self.get(f"/api/runs/{run.id}")["images"], {"sheet": "gs://bkt/sheet.png"})
 
     def test_invalid_log_is_atomic(self):
         run = self.client.start("project", "run")
@@ -182,7 +186,68 @@ class TrackerTests(unittest.TestCase):
         for path, mime in (("/", "text/html"), ("/app.js", "text/javascript"), ("/style.css", "text/css")):
             with urlopen(self.url + path, timeout=3) as response:
                 self.assertEqual(response.headers.get_content_type(), mime)
+                self.assertIn("img-src 'self'", response.headers["Content-Security-Policy"])
                 self.assertTrue(response.read())
+
+    def test_images_attach_and_serve(self):
+        import io
+        from unittest import mock
+        import runtrack
+        sheet = "gs://renders-bucket/pilot/clip01/contact_sheet.png"
+        run = self.client.start("render", "pilot", images={"clip01/sheet": sheet})
+        for bad in ({"svg": "gs://bkt/x.svg"}, {"web": "https://example.com/x.png"},
+                    {"local": "local:x.png"}, {"no type": "gs://bkt/x"}, {"bad label!": "gs://bkt/x.png"},
+                    {f"i{n}": f"gs://bkt/{n}.png" for n in range(33)}):
+            with self.assertRaises(HTTPError) as caught:
+                run.finish("failed", images=bad)
+            self.assertEqual(caught.exception.code, 400)
+        run.finish("failed", error="sync step failed")
+        run.finish("failed", images={"clip02/frame": "gs://renders-bucket/pilot/f.JPG"})
+        self.assertEqual(self.get(f"/api/runs/{run.id}")["images"],
+                         {"clip01/sheet": sheet, "clip02/frame": "gs://renders-bucket/pilot/f.JPG"})
+        self.assertEqual(self.get(f"/api/runs/{run.id}")["error"], "sync step failed")
+
+        def image(label):
+            query = "?label=" + quote(label) if label is not None else ""
+            with urlopen(f"{self.url}/api/runs/{run.id}/image{query}", timeout=3) as response:
+                return response.headers, response.read()
+
+        with self.assertRaises(HTTPError) as caught:
+            image("clip01/sheet")
+        self.assertEqual(caught.exception.code, 503)  # no --gcs-token-file
+        token = self.db.with_name("token")
+        token.write_text("tok\n")
+        self.server.gcs_token_file = token
+        png = b"\x89PNG\r\n\x1a\nrest"
+        stored = {"pilot/clip01/contact_sheet.png": png, "pilot/f.JPG": b"\xff\xd8jpeg"}
+        seen = []
+
+        def fake_urlopen(request, timeout):
+            seen.append(request.full_url)
+            name = unquote(request.full_url.split("/o/")[1].split("?")[0])
+            if name not in stored:
+                raise HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b""))
+            return io.BytesIO(stored[name])
+
+        with mock.patch.object(runtrack, "urlopen", fake_urlopen):
+            headers, body = image("clip01/sheet")
+            self.assertEqual((headers.get_content_type(), body), ("image/png", png))
+            self.assertEqual(headers["Cache-Control"], "private, max-age=300")
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+            self.assertEqual(image("clip02/frame")[0].get_content_type(), "image/jpeg")
+            for label, code in (("missing", 404), (None, 400)):
+                with self.assertRaises(HTTPError) as caught:
+                    image(label)
+                self.assertEqual(caught.exception.code, code)
+            del stored["pilot/f.JPG"]
+            with self.assertRaises(HTTPError) as caught:
+                image("clip02/frame")
+            self.assertEqual(caught.exception.code, 404)
+            with mock.patch.object(runtrack, "MAX_IMAGE", 4), self.assertRaises(HTTPError) as caught:
+                image("clip01/sheet")
+            self.assertEqual(caught.exception.code, 502)  # refused whole, never cut
+        self.assertEqual(seen[0], "https://storage.googleapis.com/storage/v1/b/renders-bucket/o/"
+                                  "pilot%2Fclip01%2Fcontact_sheet.png?alt=media")
 
     def test_datasets_register_update_and_link_runs(self):
         self.client.dataset("isbi14", "gs://bucket/isbi14/", description="Cervical cytology",
