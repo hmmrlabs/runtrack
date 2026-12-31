@@ -155,9 +155,36 @@ function card(run) {
     links.append(full, " ");
   }
   if (links.childNodes.length) article.append(links);
+  const images = Object.keys(run.images || {});
+  if (images.length) article.append(gallery(run, images));
   if (run.log_uri) article.append(logView(run));
   article.append(data, tokenList, config, remove);
   return article;
+}
+
+// Pictures the run attached, such as renders or contact sheets. The server fetches each from
+// storage; a click opens it full size.
+function gallery(run, labels) {
+  const view = node("details");
+  view.className = "images";
+  view.open = true;
+  const grid = node("div");
+  for (const label of labels) {
+    const src = `/api/runs/${run.id}/image?${new URLSearchParams({ label })}`;
+    const figure = node("figure"), link = node("a"), img = node("img");
+    img.src = src;
+    img.alt = label;
+    img.loading = "lazy";
+    img.decoding = "async";
+    link.href = src;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.append(img);
+    figure.append(link, node("figcaption", label));
+    grid.append(figure);
+  }
+  view.append(node("summary", `Images (${labels.length})`), grid);
+  return view;
 }
 
 // Terminal output as a person would see it: a carriage return redraws the line (progress bars).

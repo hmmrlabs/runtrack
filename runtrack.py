@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import sqlite3
 import tomllib
+from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit, parse_qs
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -25,7 +26,7 @@ import os
 TOKEN_FIELDS = {"input", "output", "training"}
 MAX_INT = (1 << 53) - 1  # Integers that round-trip through the browser.
 MAX_BODY = 256 * 1024
-RUN_PATH = re.compile(r"/api/runs/([a-f0-9]{32})(?:/(log|finish|series|output))?")
+RUN_PATH = re.compile(r"/api/runs/([a-f0-9]{32})(?:/(log|finish|series|output|image))?")
 LOG_URI = re.compile(r"gs://([a-z0-9][a-z0-9._-]{1,61}[a-z0-9])/(\S{1,1024})")
 LOCAL_LOG = re.compile(r"local:([A-Za-z0-9][A-Za-z0-9._-]{0,199})")
 MAX_CHUNK = 1 << 20  # bytes of a log returned per request
@@ -36,6 +37,12 @@ MAX_RUN_DATASETS = 32
 MAX_ERROR = 20000  # characters of failure text kept, from the end, where a traceback ends
 MAX_LINKS = 10
 LINK_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}")
+MAX_IMAGES = 32
+MAX_IMAGE = 32 * 2**20  # bytes; a larger picture is refused, not cut
+IMAGE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,79}")
+# Only raster types a browser draws without running anything; SVG can carry script.
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+               ".webp": "image/webp", ".gif": "image/gif"}
 
 
 class Client:
@@ -45,17 +52,29 @@ class Client:
     def _post(self, path, data):
         req = Request(self.url + path, json.dumps(data, allow_nan=False).encode(),
                       {"Content-Type": "application/json"}, method="POST")
-        with urlopen(req, timeout=10) as response:
-            return json.load(response)
+        try:
+            with urlopen(req, timeout=10) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            # Put the server's reason in the message, so "HTTP Error 400" says what was refused.
+            try:
+                detail = json.load(exc).get("error", "")
+            except (ValueError, AttributeError):
+                detail = ""
+            if detail:
+                exc.msg = f"{exc.msg}: {detail}"
+            raise
 
     def start(self, project, name, *, model="", revision="", config=None, datasets=None,
-              links=None):
+              links=None, images=None):
         """Start a run. `datasets` names registered datasets the run uses; `links` maps labels to
-        http(s) URLs shown with the run, such as its job log or Slack thread."""
+        http(s) URLs shown with the run, such as its job log or Slack thread; `images` maps labels
+        to pictures in Cloud Storage (gs://bucket/object.png), shown with the run."""
         run = self._post("/api/runs", dict(project=project, name=name, model=model,
                                           revision=revision, config={} if config is None else config,
                                           datasets=[] if datasets is None else datasets,
-                                          links={} if links is None else links))
+                                          links={} if links is None else links,
+                                          images={} if images is None else images))
         return Run(self, run["id"])
 
     def dataset(self, name, uri, *, description="", license="", size_bytes=None, files=None,
@@ -77,12 +96,14 @@ class Run:
                           dict(step=step, metrics={} if metrics is None else metrics,
                                tokens={} if tokens is None else tokens))
 
-    def finish(self, status="completed", *, error="", links=None, log=""):
+    def finish(self, status="completed", *, error="", links=None, log="", images=None):
         """End the run. `error` says why it failed (the end of a traceback or log is kept);
         `links` adds labelled URLs; `log` points at the full output (local:NAME or
-        gs://bucket/object), served at /api/runs/ID/output. Finishing again with the same status
-        only adds those."""
-        body = {"status": status, "error": error, "links": {} if links is None else links}
+        gs://bucket/object), served at /api/runs/ID/output; `images` adds labelled pictures in
+        Cloud Storage (gs://bucket/object.png, .jpg, .webp or .gif), served at
+        /api/runs/ID/image?label=LABEL. Finishing again with the same status only adds those."""
+        body = {"status": status, "error": error, "links": {} if links is None else links,
+                "images": {} if images is None else images}
         if log:
             body["log"] = log
         self.client._post(f"/api/runs/{self.id}/finish", body)
@@ -129,6 +150,26 @@ def links_field(value, existing=None):
     return links
 
 
+def image_type(uri):
+    return IMAGE_TYPES.get(os.path.splitext(uri)[1].lower())
+
+
+def images_field(value, existing=None):
+    """Labelled pictures kept in Cloud Storage, merged over `existing`. Only the pointer is stored;
+    the server fetches the picture with --gcs-token-file when the dashboard shows it."""
+    images = dict(existing or {})
+    for label, uri in object_field(value, "images").items():
+        if not IMAGE_LABEL.fullmatch(label):
+            raise APIError("Image labels are 1–80 letters, digits, spaces, '.', '_', '-' or '/'")
+        if not isinstance(uri, str) or not LOG_URI.fullmatch(uri) or image_type(uri) is None:
+            raise APIError("Images must be gs://bucket/object URIs ending .png, .jpg, .jpeg, .webp "
+                           "or .gif")
+        images[label] = uri
+    if len(images) > MAX_IMAGES:
+        raise APIError(f"A run holds at most {MAX_IMAGES} images")
+    return images
+
+
 def log_field(value):
     """Where the run's output is: local:NAME, a file in the server's --log-dir that may still be
     growing, or gs://bucket/object (gzip if it ends in .gz) once archived."""
@@ -160,15 +201,21 @@ def log_slice(server, uri, offset, tail):
     return data[start:start + MAX_CHUNK], start + len(data[start:start + MAX_CHUNK])
 
 
-def read_log(uri, token_file):
-    """The end of a log kept in Cloud Storage, unzipped, fetched with the access token in
-    token_file (refreshed by the host). Only the last MAX_LOG bytes are returned."""
+def gcs_open(uri, token_file):
+    """Open gs://bucket/object for reading with the access token in token_file (refreshed by the
+    host)."""
     bucket, name = LOG_URI.fullmatch(uri).groups()
     token = Path(token_file).read_text().strip()
     request = Request(f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/{quote(name, safe='')}"
                       "?alt=media", headers={"Authorization": f"Bearer {token}"})
-    with urlopen(request, timeout=30) as response:
-        stream = gzip.GzipFile(fileobj=response) if name.endswith(".gz") else response
+    return urlopen(request, timeout=30)
+
+
+def read_log(uri, token_file):
+    """The end of a log kept in Cloud Storage, unzipped. Only the last MAX_LOG bytes are
+    returned."""
+    with gcs_open(uri, token_file) as response:
+        stream = gzip.GzipFile(fileobj=response) if uri.endswith(".gz") else response
         tail, size = deque(), 0
         while chunk := stream.read(1 << 20):
             tail.append(chunk)
@@ -176,6 +223,16 @@ def read_log(uri, token_file):
             while size - len(tail[0]) >= MAX_LOG:
                 size -= len(tail.popleft())
     return b"".join(tail)[-MAX_LOG:]
+
+
+def read_image(uri, token_file):
+    """A picture kept in Cloud Storage, whole. One over MAX_IMAGE bytes is refused, since a cut
+    picture is a broken one."""
+    with gcs_open(uri, token_file) as response:
+        data = response.read(MAX_IMAGE + 1)
+    if len(data) > MAX_IMAGE:
+        raise APIError(f"The image is larger than {MAX_IMAGE >> 20} MiB", 502)
+    return data
 
 
 def error_field(value):
@@ -242,11 +299,12 @@ def create_run(db, data):
         "status": "running",
         "links": json.dumps(links_field(data.get("links", {}))),
         "log_uri": log_field(data.get("log", "")),
+        "images": json.dumps(images_field(data.get("images", {}))),
     }
     db.execute("""INSERT INTO runs(id, project, name, model, revision, config, created_at, status, links,
-                                   log_uri)
+                                   log_uri, images)
                   VALUES (:id, :project, :name, :model, :revision, :config, :created_at, :status,
-                          :links, :log_uri)""", run)
+                          :links, :log_uri, :images)""", run)
     for name in datasets:
         if db.execute("SELECT 1 FROM datasets WHERE name = ?", (name,)).fetchone() is None:
             raise APIError(f"Unknown dataset: {name}; register it first", 404)
@@ -324,9 +382,9 @@ def log_step(db, run_id, data):
 
 
 def finish_run(db, run_id, data):
-    """End a run, with an optional failure text and links. Finishing a finished run again with the
-    same status keeps its first error and adds links, so a supervisor can attach a log link after
-    the run reported its own failure."""
+    """End a run, with an optional failure text, links and images. Finishing a finished run again
+    with the same status keeps its first error and adds links and images, so a supervisor can
+    attach a log link or renders after the run reported its own failure."""
     status = data.get("status", "completed")
     if status not in ("completed", "failed", "cancelled"):
         raise APIError("Invalid finish status")
@@ -338,14 +396,15 @@ def finish_run(db, run_id, data):
     if current != "running" and current != status:
         raise APIError("Run has already finished with a different status", 409)
     links = json.dumps(links_field(data.get("links", {}), json.loads(run["links"])))
+    images = json.dumps(images_field(data.get("images", {}), json.loads(run["images"])))
     if current == "running":
-        db.execute("UPDATE runs SET status = ?, finished_at = ?, error = ?, links = ?, "
+        db.execute("UPDATE runs SET status = ?, finished_at = ?, error = ?, links = ?, images = ?, "
                    "log_uri = CASE WHEN ? = '' THEN log_uri ELSE ? END WHERE id = ?",
-                   (status, now(), error, links, log, log, run_id))
+                   (status, now(), error, links, images, log, log, run_id))
     else:
         db.execute("UPDATE runs SET error = CASE WHEN error = '' THEN ? ELSE error END, links = ?, "
-                   "log_uri = CASE WHEN ? = '' THEN log_uri ELSE ? END WHERE id = ?",
-                   (error, links, log, log, run_id))
+                   "images = ?, log_uri = CASE WHEN ? = '' THEN log_uri ELSE ? END WHERE id = ?",
+                   (error, links, images, log, log, run_id))
     return {"ok": True}
 
 
@@ -353,6 +412,7 @@ def run_details(db, run_id):
     run = get_run(db, run_id)
     run["config"] = json.loads(run["config"])
     run["links"] = json.loads(run["links"])
+    run["images"] = json.loads(run["images"])
     run["metrics"] = [r[0] for r in db.execute(
         "SELECT DISTINCT name FROM points WHERE run_id = ? AND kind = 'metric' ORDER BY name", (run_id,)
     )]
@@ -371,15 +431,14 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, data, status=200, mime="application/json; charset=utf-8", headers=None):
         body = data if isinstance(data, bytes) else json.dumps(data, allow_nan=False).encode()
         self.send_response(status)
-        for name, value in (headers or {}).items():
+        for name, value in {"Cache-Control": "no-store", **(headers or {})}.items():
             self.send_header(name, value)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-                         "base-uri 'none'; frame-ancestors 'none'")
+                         "img-src 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -448,6 +507,23 @@ class Handler(BaseHTTPRequestHandler):
                         raise APIError(f"Could not read the log: {exc}", 502)
                     return self.reply(body, mime="text/plain; charset=utf-8",
                                       headers={"X-Log-Offset": str(end)})
+                elif match[2] == "image":
+                    label = text(query.get("label", [""])[0], "label", required=True, limit=80)
+                    uri = json.loads(get_run(db, match[1])["images"]).get(label)
+                    if uri is None:
+                        raise APIError("This run has no image with that label", 404)
+                    if not self.server.gcs_token_file:
+                        raise APIError("This server cannot read stored images (no --gcs-token-file)", 503)
+                    try:
+                        body = read_image(uri, self.server.gcs_token_file)
+                    except HTTPError as exc:
+                        if exc.code == 404:
+                            raise APIError("The image is not in storage", 404)
+                        raise APIError(f"Could not read the image: {exc}", 502)
+                    except OSError as exc:
+                        raise APIError(f"Could not read the image: {exc}", 502)
+                    return self.reply(body, mime=image_type(uri),
+                                      headers={"Cache-Control": "private, max-age=300"})
                 elif match[2] == "series":
                     metric = text(query.get("metric", [""])[0], "metric", required=True)
                     get_run(db, match[1])
@@ -524,7 +600,8 @@ def make_server(host, port, db_path, gcs_token_file=None, log_dir=None):
         columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
         for column, definition in (("error", "TEXT NOT NULL DEFAULT ''"),
                                    ("links", "TEXT NOT NULL DEFAULT '{}'"),
-                                   ("log_uri", "TEXT NOT NULL DEFAULT ''")):
+                                   ("log_uri", "TEXT NOT NULL DEFAULT ''"),
+                                   ("images", "TEXT NOT NULL DEFAULT '{}'")):
             if column not in columns:
                 db.execute(f"ALTER TABLE runs ADD COLUMN {column} {definition}")
     server = ThreadingHTTPServer((host, port), Handler)

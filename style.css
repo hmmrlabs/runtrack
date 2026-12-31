@@ -26,3 +26,8 @@ svg text { font-size: 13px; fill: #172236; }
 .error summary { color: #b24020; font-weight: 600; }
 .error pre { max-height: 20rem; overflow: auto; border-left: 3px solid #b24020; padding-left: .5rem; }
 .log pre { max-height: 28rem; overflow: auto; background: #111; color: #ddd; padding: .5rem; }
+.images > div { display: grid; gap: .65rem; margin-top: .5rem;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); }
+.images figure { margin: 0; }
+.images img { display: block; width: 100%; height: auto; border: 1px solid #dbe2ec; border-radius: .35rem; }
+.images figcaption { font-size: .85rem; color: #445369; }
